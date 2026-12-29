@@ -10,7 +10,6 @@ from unittest import mock
 sys.path.insert(0, str(Path(__file__).parent))
 
 import db
-import run_hourly
 import sync_master_data
 import sync_schedules
 import sync_shapes
@@ -134,15 +133,26 @@ class SyncJobsTest(unittest.TestCase):
             at = (datetime.now(timezone.utc)-timedelta(hours=hours)).isoformat()
             self.conn.execute("INSERT INTO job_runs (job_name,started_at,status) "
                               "VALUES ('sync_master_data',?,?)", (at, status))
-        self.assertTrue(run_hourly._master_sync_due(self.conn))
+        self.assertTrue(sync_master_data.sync_due(self.conn))
         ran(200, "success")
-        self.assertTrue(run_hourly._master_sync_due(self.conn))
+        self.assertTrue(sync_master_data.sync_due(self.conn))
         ran(7, "partial")
-        self.assertTrue(run_hourly._master_sync_due(self.conn))
+        self.assertTrue(sync_master_data.sync_due(self.conn))
         ran(1, "partial")
-        self.assertFalse(run_hourly._master_sync_due(self.conn))
+        self.conn.commit()
+        # The server on the VPS asks the same question every 15 minutes.
+        import compute_daily_report
+        import generate_site_data
+        import serve_site
+        with mock.patch.object(sync_master_data, "main") as master, \
+                mock.patch.object(sync_schedules, "main"), \
+                mock.patch.object(compute_daily_report, "main"), \
+                mock.patch.object(generate_site_data, "main"):
+            serve_site.run_cycle()
+        master.assert_not_called()
+        self.assertFalse(sync_master_data.sync_due(self.conn))
         ran(0, "success")
-        self.assertFalse(run_hourly._master_sync_due(self.conn))
+        self.assertFalse(sync_master_data.sync_due(self.conn))
 
 
 if __name__ == "__main__":

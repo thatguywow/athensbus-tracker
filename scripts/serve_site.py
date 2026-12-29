@@ -94,18 +94,8 @@ def run_cycle():
     #    νέες γραμμές/αλλαγές διαδρομών/εποχιακά προγράμματα να πιάνονται
     #    αυτόματα. Ελαφρύς έλεγχος: μία ερώτηση στο job_runs.
     conn = db.get_connection()
-    row = conn.execute(
-        "SELECT MAX(started_at) m FROM job_runs "
-        "WHERE job_name='sync_master_data' AND status='success'").fetchone()
+    due = sync_master_data.sync_due(conn)
     conn.close()
-    due = True
-    if row and row["m"]:
-        try:
-            from datetime import timezone, timedelta
-            due = (datetime.now(timezone.utc)
-                   - datetime.fromisoformat(row["m"])) > timedelta(days=7)
-        except ValueError:
-            pass
     if due:
         log.info("Master data refresh (εβδομαδιαίο)...")
         try:

@@ -13,6 +13,7 @@ from __future__ import annotations
 import logging
 import sys
 import time
+from datetime import datetime, timedelta, timezone
 
 import db
 import oasa_client as oasa
@@ -201,6 +202,27 @@ def sync_terminals(conn, synced_at: str) -> int:
 # προσπάθειες, retry στα 403). Το probe δείχνει καθαρή ζώνη έως ~20/s· στα 8/s
 # η εβδομαδιαία δουλειά αργεί λίγα λεπτά παραπάνω και δεν ενοχλεί τον poller.
 MASTER_PACE_RATE = 8.0
+
+
+def sync_due(conn) -> bool:
+    """True αν ο τελευταίος επιτυχής master sync είναι >7 ημέρες πίσω (ή δεν
+    έχει γίνει ποτέ) — γραμμές/διαδρομές/στάσεις ανανεώνονται εβδομαδιαία."""
+    # One route that always fails keeps every run `partial`. That must not
+    # repeat all 2,000 requests every hour.
+    recent = (datetime.now(timezone.utc) - timedelta(hours=6)).isoformat()
+    if conn.execute("SELECT 1 FROM job_runs WHERE job_name='sync_master_data' "
+                    "AND status='partial' AND started_at>?", (recent,)).fetchone():
+        return False
+    row = conn.execute(
+        "SELECT MAX(started_at) m FROM job_runs "
+        "WHERE job_name='sync_master_data' AND status='success'").fetchone()
+    if not row or not row["m"]:
+        return True
+    try:
+        last = datetime.fromisoformat(row["m"])
+    except ValueError:
+        return True
+    return datetime.now(timezone.utc) - last > timedelta(days=7)
 
 
 def main():

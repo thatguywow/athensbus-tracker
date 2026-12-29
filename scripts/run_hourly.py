@@ -24,7 +24,7 @@ from logging.handlers import RotatingFileHandler
 import os
 import subprocess
 import sys
-from datetime import date, datetime, timedelta, timezone
+from datetime import date, datetime, timezone
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).parent))
@@ -55,26 +55,6 @@ log = logging.getLogger("run_hourly")
 REPO_ROOT = str(Path(__file__).parent.parent)
 
 
-
-def _master_sync_due(conn) -> bool:
-    """True αν ο τελευταίος επιτυχής master sync είναι >7 ημέρες πίσω (ή δεν
-    έχει γίνει ποτέ) — γραμμές/διαδρομές/στάσεις ανανεώνονται εβδομαδιαία."""
-    # One route that always fails keeps every run `partial`. That must not
-    # repeat all 2,000 requests every hour.
-    recent = (datetime.now(timezone.utc) - timedelta(hours=6)).isoformat()
-    if conn.execute("SELECT 1 FROM job_runs WHERE job_name='sync_master_data' "
-                    "AND status='partial' AND started_at>?", (recent,)).fetchone():
-        return False
-    row = conn.execute(
-        "SELECT MAX(started_at) m FROM job_runs "
-        "WHERE job_name='sync_master_data' AND status='success'").fetchone()
-    if not row or not row["m"]:
-        return True
-    try:
-        last = datetime.fromisoformat(row["m"])
-    except ValueError:
-        return True
-    return datetime.now(timezone.utc) - last > timedelta(days=7)
 
 def schedule_already_synced_today(conn) -> bool:
     today = db.athens_service_date()
@@ -135,7 +115,7 @@ def main():
     # Step 0: master data (γραμμές/διαδρομές/στάσεις) — αυτόματη εβδομαδιαία
     # ανανέωση, ώστε νέες γραμμές, αλλαγές διαδρομών και οι εποχιακές
     # μεταβάσεις (θερινό/χειμερινό) να πιάνονται χωρίς χειροκίνητο setup.
-    if _master_sync_due(conn):
+    if sync_master_data.sync_due(conn):
         log.info("Master data refresh (weekly)...")
         try:
             sync_master_data.main()
