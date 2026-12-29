@@ -48,6 +48,9 @@ def _migrate(conn):
             except Exception:
                 pass
 
+    # No query looks up stop times by stop, and this index only cost space.
+    conn.execute("DROP INDEX IF EXISTS idx_tst_stop")
+
     # Persistent median route trip duration (for departure extrapolation)
     add_column("route_rotation", "median_trip_duration_mins", "REAL")
     add_column("route_rotation", "duration_samples", "TEXT")

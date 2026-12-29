@@ -15,6 +15,7 @@ import db
 from trip_reconstruction_passages import reconstruct_route_day_from_passages as reconstruct_route_day
 from rotation_slots import compute_all_slots
 from audit_day import run_audit, purge_audit
+from purge_details import purge as purge_details
 from chain_consistency import tighten_chain
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
@@ -302,6 +303,11 @@ def _compute_one_day(service_date: str, computed_at: str, full: bool = False):
 
             purged = purge_old_data(conn, RETENTION_DAYS)
             conn.commit()
+            try:
+                purge_details(conn, max_trips=20_000)  # about one busy day
+            except Exception as e:                     # the report itself is done
+                conn.rollback()
+                log.warning("Purge of old details failed, next cycle tries again: %s", e)
 
             run.detail = (
                 f"date={service_date} trips={total_trips} "

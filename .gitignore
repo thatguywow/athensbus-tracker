@@ -11,6 +11,7 @@ venv/
 .vscode/
 local_poller.log
 db/*.db
+db/*.db.*
 run_hourly.log
 serve_site.log
 rate_probe_results.json

@@ -42,6 +42,7 @@ import db  # noqa: E402
 
 KEEP = 7            # πόσα αντίγραφα κρατάμε
 CHUNK = 1 << 20
+RESERVE = 200_000_000   # μένει πάντα ελεύθερο για τον poller
 
 
 def _sha256(path: str) -> str:
@@ -63,19 +64,36 @@ def main():
     tmp = os.path.join(out_dir, f"athensbus-{stamp}.db")
     final = tmp + ".gz"
 
-    t0 = time.time()
-    # Online backup: consistent snapshot while the poller keeps writing.
-    source = sqlite3.connect(src)
-    dest = sqlite3.connect(tmp)
-    with dest:
-        source.backup(dest)
-    dest.close()
-    source.close()
+    # A full disk stops the poller. Rather no backup than that.
+    done = sorted(f for f in os.listdir(out_dir)
+                  if f.startswith("athensbus-") and f.endswith(".db.gz"))
+    size = os.path.getsize(src)
+    packed = os.path.getsize(os.path.join(out_dir, done[-1])) if done else size // 3
+    need = size + int(packed * 1.1) + RESERVE
+    free = shutil.disk_usage(out_dir).free
+    if free < need:
+        sys.exit(f"ΣΦΑΛΜΑ: δεν έγινε αντίγραφο, ελεύθερα {free/1e6:.0f}MB, "
+                 f"χρειάζονται {need/1e6:.0f}MB")
 
-    with open(tmp, "rb") as fi, gzip.open(final, "wb", compresslevel=6) as fo:
-        shutil.copyfileobj(fi, fo, CHUNK)
-    raw = os.path.getsize(tmp)
-    os.remove(tmp)
+    t0 = time.time()
+    part = final + ".part"
+    try:
+        # Online backup: consistent snapshot while the poller keeps writing.
+        source = sqlite3.connect(src)
+        dest = sqlite3.connect(tmp)
+        with dest:
+            source.backup(dest)
+        dest.close()
+        source.close()
+
+        with open(tmp, "rb") as fi, gzip.open(part, "wb", compresslevel=6) as fo:
+            shutil.copyfileobj(fi, fo, CHUNK)
+        raw = os.path.getsize(tmp)
+        os.replace(part, final)
+    finally:
+        for leftover in (tmp, tmp + "-journal", part):
+            if os.path.exists(leftover):
+                os.remove(leftover)
     comp = os.path.getsize(final)
 
     print(f"{os.path.basename(final)}  {raw/1e6:.0f}MB → {comp/1e6:.0f}MB "

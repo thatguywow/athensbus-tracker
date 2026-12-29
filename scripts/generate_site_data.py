@@ -382,7 +382,7 @@ def generate_for_date(conn, service_date: str):
     depots_out = []
     for dname, types in depot_map.items():
         type_list = sorted(({"type": t, "count": c} for t, c in types.items()),
-                           key=lambda x: -x["count"])
+                           key=lambda x: (-x["count"], x["type"]))
         depots_out.append({
             "depot": dname,
             "total": sum(types.values()),

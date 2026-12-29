@@ -83,7 +83,7 @@ CREATE TABLE IF NOT EXISTS terminus_observations (
 );
 CREATE INDEX IF NOT EXISTS idx_terminus_route ON terminus_observations(route_code, observed_at);
 
--- ─────────────────────── Computed trips (kept forever) ──────────────────────────────
+-- ─────────────────────── Computed trips (see purge_details.py) ──────────────────────────────
 
 CREATE TABLE IF NOT EXISTS trips (
     id              INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -110,7 +110,6 @@ CREATE TABLE IF NOT EXISTS trip_stop_times (
     method      TEXT    -- 'interpolated', 'snapped', 'terminus_observed'
 );
 CREATE INDEX IF NOT EXISTS idx_tst_trip ON trip_stop_times(trip_id);
-CREATE INDEX IF NOT EXISTS idx_tst_stop ON trip_stop_times(stop_code);
 
 CREATE TABLE IF NOT EXISTS vehicle_departures (
     id              INTEGER PRIMARY KEY AUTOINCREMENT,
