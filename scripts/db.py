@@ -116,10 +116,19 @@ def _migrate(conn):
     # Χρόνος στάσης στη στάση, σε δευτερόλεπτα. Προκύπτει από πάγωμα της
     # προόδου δίπλα σε στάση — πληροφορία που ο ΟΑΣΑ δεν δημοσιεύει καθόλου.
     add_column("stop_passages", "dwell_s", "REAL")
+    add_column("trip_stop_times", "source_method", "TEXT")
 
     # Loop-route fix: rebuild stop_passages if its UNIQUE key predates
     # stop_order (see _migrate_passages_unique).
     _migrate_passages_unique(conn)
+    # Add after any legacy table rebuild so new observations retain their anchors.
+    for table in ("stop_passages", "trip_stop_times"):
+        add_column(table, "gps_anchor", "TEXT")
+        add_column(table, "gps_gap_s", "REAL")
+        add_column(table, "gps_error_m", "REAL")
+    # The legacy uniqueness migration rebuilds the table and drops its indexes.
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_passages_route_time "
+                 "ON stop_passages(route_code, passed_at)")
 
     # Καθάρισμα των συσσωρευμένων διπλών αλλαγών βάρδιας (βλ. assign_slots).
     _migrate_dedup_handoffs(conn)
@@ -191,7 +200,6 @@ def _migrate_passages_unique(conn):
         return
 
     log.info("Migrating stop_passages to the stop_order-aware UNIQUE key…")
-    conn.execute("PRAGMA foreign_keys=OFF")
     conn.execute("""
         CREATE TABLE IF NOT EXISTS stop_passages_new (
             id           INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -203,14 +211,16 @@ def _migrate_passages_unique(conn):
             passed_at    TEXT NOT NULL,
             service_date TEXT NOT NULL,
             recorded_at  TEXT NOT NULL,
-            UNIQUE(route_code, stop_code, stop_order, vehicle_no, passed_at)
+            method       TEXT NOT NULL DEFAULT 'disappearance',
+            dwell_s      REAL,
+            UNIQUE(route_code, stop_code, stop_order, vehicle_no, passed_at, method)
         )""")
     conn.execute("""
-        INSERT OR IGNORE INTO stop_passages_new
-            (route_code, stop_code, stop_type, stop_order,
-             vehicle_no, passed_at, service_date, recorded_at)
-        SELECT route_code, stop_code, stop_type, stop_order,
-               vehicle_no, passed_at, service_date, recorded_at
+        INSERT INTO stop_passages_new
+            (id, route_code, stop_code, stop_type, stop_order,
+             vehicle_no, passed_at, service_date, recorded_at, method, dwell_s)
+        SELECT id, route_code, stop_code, stop_type, stop_order,
+               vehicle_no, passed_at, service_date, recorded_at, COALESCE(method,'disappearance'), dwell_s
         FROM stop_passages""")
     conn.execute("DROP TABLE stop_passages")
     conn.execute("ALTER TABLE stop_passages_new RENAME TO stop_passages")
@@ -233,18 +243,23 @@ def now_utc_iso() -> str:
 SERVICE_DAY_START_HOUR = 4
 
 
-def athens_service_date(dt_utc: datetime | None = None) -> str:
-    """Service date (YYYY-MM-DD) for a UTC datetime (default: now)."""
-    from datetime import timedelta
+def athens_now(dt_utc: datetime | None = None) -> datetime:
+    """Return aware Europe/Athens datetime for a UTC datetime (default: now)."""
     if dt_utc is None:
         dt_utc = datetime.now(timezone.utc)
     if dt_utc.tzinfo is None:
         dt_utc = dt_utc.replace(tzinfo=timezone.utc)
     try:
         from zoneinfo import ZoneInfo
-        local = dt_utc.astimezone(ZoneInfo("Europe/Athens"))
+        return dt_utc.astimezone(ZoneInfo("Europe/Athens"))
     except Exception:
-        local = dt_utc
+        return dt_utc
+
+
+def athens_service_date(dt_utc: datetime | None = None) -> str:
+    """Service date (YYYY-MM-DD) for a UTC datetime (default: now)."""
+    from datetime import timedelta
+    local = athens_now(dt_utc)
     return (local - timedelta(hours=SERVICE_DAY_START_HOUR)).date().isoformat()
 
 

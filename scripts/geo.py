@@ -148,7 +148,11 @@ class RouteShape:
             err = math.hypot(px - cx, py - cy)
             if err < best_err:
                 best_err = err
-                best_d = self.dist[i] + t * math.sqrt(seg_len2)
+                # Stay in the cumulative reference used by _seg_at and stop
+                # offsets. Recomputing a metric length can move a vertex by
+                # a fraction of a nanometre onto the opposite heading.
+                best_d = (self.dist[i+1] if t == 1.0 else
+                          self.dist[i] + t * (self.dist[i+1] - self.dist[i]))
         return None if best_d is None else (best_d, best_err)
 
     def bearing_at(self, dist_m: float) -> float | None:
@@ -224,3 +228,110 @@ def interpolate_crossing(d0: float, t0: float, d1: float, t1: float,
     frac = (d_target - d0) / (d1 - d0)
     frac = 0.0 if frac < 0.0 else (1.0 if frac > 1.0 else frac)
     return t0 + (t1 - t0) * frac
+
+def ordered_snaps(shape: RouteShape, stops, max_error=150.0):
+    """Minimum squared projection error over strictly ordered route positions.
+
+    Intended for repairing failed or collapsed greedy snaps during shape sync.
+    Missing candidates and impossible orders return None. Never silently copy
+    another stop's distance. The metadata radius is independent of GPS radius.
+    """
+    if not stops or any(a[0]>=b[0] for a,b in zip(stops,stops[1:])):
+        return None
+    vertices = [(x*shape.m_lat,y*shape.m_lng,d)
+                for x,y,d in zip(shape.lat,shape.lng,shape.dist)]
+    # Remove repeated vertices before testing the direction on either side.
+    points = []
+    for p in vertices:
+        if not points or p[:2]!=points[-1][:2]:
+            points.append(p)
+    segments = []
+    for (x,y,d),(u,v,e) in zip(points,points[1:]):
+        if not d < e:
+            return None
+        dx,dy = u-x,v-y
+        segments.append((x,y,d,e-d,dx,dy,dx*dx+dy*dy))
+
+    layers = []
+    for _,_,lat,lng in stops:
+        if lat is None or lng is None:
+            return None
+        px,py = lat*shape.m_lat,lng*shape.m_lng
+        layer = []
+        prev = layers[-1] if layers else []
+        k = 0
+        best = None
+        for i,(x,y,d,step,dx,dy,norm) in enumerate(segments):
+            vx,vy = px-x,py-y
+            f = min(1.,max(0.,(vx*dx+vy*dy)/norm))
+            ex,ey = vx-f*dx,vy-f*dy
+            err2 = ex*ex+ey*ey
+            if not err2<=max_error*max_error:
+                continue
+            if f==0. and i and ex*segments[i-1][4]+ey*segments[i-1][5]<0:
+                continue
+            if f==1. and i+1<len(segments) and ex*segments[i+1][4]+ey*segments[i+1][5]>0:
+                continue
+            dist = d+step*f
+            if layer and abs(layer[-1][0]-dist)<1e-6:
+                continue
+            while k<len(prev) and prev[k][0]+1.<=dist:
+                if best is None or prev[k][1]<prev[best][1]:
+                    best=k
+                k+=1
+            if prev and best is None:
+                continue
+            layer.append((dist,err2+(prev[best][1] if prev else 0.),best,math.sqrt(err2)))
+        if not layer:
+            return None
+        layers.append(layer)
+    j = min(range(len(layer)),key=lambda i:layer[i][1])
+    out = []
+    for layer,(order,code,_,_) in zip(reversed(layers),reversed(stops)):
+        dist,_,j,err = layer[j]
+        out.append((order,code,dist,err))
+    return out[::-1]
+
+
+def valid_offsets(rows, max_error=150.):
+    """Check (order, code, distance, error) in route order before tracking."""
+    return bool(rows) and all(
+        d is not None and math.isfinite(d) and d>=0 and e is not None and 0<=e<=max_error
+        for _,_,d,e in rows) and all(
+        a[0]<b[0] and (a[2]<b[2] or (a[2]==b[2] and a[1]==b[1]))
+        for a,b in zip(rows,rows[1:])) and (len(rows)==1 or rows[0][2]<rows[-1][2])
+
+
+def checked_snaps(shape, stops, max_error=150.):
+    """Preserve usable snaps and only retry invalid sequences globally."""
+    initial = snap_stops(shape, stops)
+    if valid_offsets(initial,max_error):
+        return initial, False
+    fixed = ordered_snaps(shape,stops,max_error)
+    if fixed:
+        return fixed, True
+    if len(stops)>=4:
+        # Keep supported interior stops only if exactly one endpoint can
+        # explain the conflict. The missing endpoint keeps its original order
+        # and a non-emitting sentinel, never a manufactured crossing.
+        prefix = ordered_snaps(shape,stops[:-1],max_error)
+        suffix = ordered_snaps(shape,stops[1:],max_error)
+        if prefix and not suffix:
+            return prefix+[(stops[-1][0],stops[-1][1],shape.total,math.inf)], True
+        if suffix and not prefix:
+            return [(stops[0][0],stops[0][1],0.,math.inf)]+suffix, True
+    return initial, False
+
+
+def supported_offsets(rows, max_error=150.):
+    if valid_offsets(rows,max_error):
+        return True
+    if len(rows)<4:
+        return False
+    missing = [i for i,(_,_,_,err) in enumerate(rows) if err is None or err==math.inf]
+    if missing==[0]:
+        return rows[0][0]<rows[1][0] and rows[0][2]==0 and valid_offsets(rows[1:],max_error)
+    if missing==[len(rows)-1]:
+        return (rows[-2][0]<rows[-1][0] and rows[-2][2]<=rows[-1][2]
+                and valid_offsets(rows[:-1],max_error))
+    return False

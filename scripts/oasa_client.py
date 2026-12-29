@@ -13,6 +13,7 @@ import time
 import random
 import logging
 from dataclasses import dataclass, field
+from oasa_time import parse_local_fix
 from datetime import datetime, timezone
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from typing import Any
@@ -87,16 +88,20 @@ def _session() -> requests.Session:
 
 
 class OasaApiError(Exception):
-    pass
+    def __init__(self, message, outcome="api_error", retry_after=None, *, reply_shape=None):
+        super().__init__(message)
+        self.outcome = outcome
+        self.retry_after = retry_after
+        self.reply_shape = reply_shape
 
 
 def _request(act: str, params: dict[str, str] | None = None,
-             timeout=DEFAULT_TIMEOUT, retry_forbidden: bool = True,
+             timeout=DEFAULT_TIMEOUT,
              attempts: int | None = None) -> Any:
     """
     Single request with retries. Returns parsed JSON or raises OasaApiError.
 
-    retry_forbidden=False → a 403/429 fails immediately (no retry).
+    HTTP 403 and 429 always fail immediately, including during data sync.
     attempts=1 → single shot, no retries at all. Used for the high-volume
     getStopArrivals: the round-robin poller re-polls each stop within ~one
     cycle anyway, so retrying (403 OR timeout) only wastes worker time —
@@ -119,15 +124,16 @@ def _request(act: str, params: dict[str, str] | None = None,
             if resp.status_code == 404:
                 return []
             # Rate-limit on a high-volume endpoint: fail fast, don't hammer.
-            if resp.status_code in (403, 429) and not retry_forbidden:
-                raise OasaApiError(f"act={act} rate-limited ({resp.status_code})")
+            if resp.status_code in (403, 429):
+                raise OasaApiError(f"act={act} rate-limited ({resp.status_code})",
+                                   str(resp.status_code), resp.headers.get("Retry-After"))
             resp.raise_for_status()
             text = resp.text.strip()
             if not text:
                 raise OasaApiError(f"empty response for act={act}")
             return json.loads(text)
         except OasaApiError as e:
-            if "rate-limited" in str(e):
+            if e.outcome in ("403", "429"):
                 raise                       # non-retryable by request
             last_err = e
             if attempt < max_tries:
@@ -141,9 +147,13 @@ def _request(act: str, params: dict[str, str] | None = None,
                             act, attempt, max_tries, e, sleep_s)
                 time.sleep(sleep_s)
 
+    outcome = ("timeout" if isinstance(last_err, requests.Timeout)
+               else "parse_error" if isinstance(last_err, json.JSONDecodeError)
+               else "network_error" if isinstance(last_err, requests.RequestException)
+               else "api_error")
     raise OasaApiError(
-        f"act={act} params={params} failed after {max_tries} attempts: {last_err}"
-    )
+        f"act={act} params={params} failed after {max_tries} attempts: {last_err}", outcome
+    ) from last_err
 
 
 # ── Individual endpoint wrappers ─────────────────────────────────────────────
@@ -192,10 +202,15 @@ def get_bus_location(route_code: str) -> list[dict]:
     το πρόβλημα ήταν ο τρόπος κλήσης, όχι το endpoint.
     """
     result = _request("getBusLocation", {"p1": route_code},
-                      timeout=8, retry_forbidden=False, attempts=1)
+                      timeout=8, attempts=1)
     if result is None:
         return []
-    return result if isinstance(result, list) else []
+    if not isinstance(result, list):
+        # A quoted empty string is distinct from a trusted empty array.
+        # Record only its type, never the malformed payload itself.
+        shape = "empty_string" if result == "" else type(result).__name__
+        raise OasaApiError("Unexpected polling response", "parse_error", reply_shape=shape)
+    return result
 
 
 def web_get_routes_details_and_stops(route_code: str) -> dict:
@@ -217,10 +232,15 @@ def get_stop_arrivals(stop_code: str) -> list[dict]:
     route_descr, etc.
     """
     result = _request("getStopArrivals", {"p1": stop_code},
-                      timeout=5, retry_forbidden=False, attempts=1)
+                      timeout=5, attempts=1)
     if result is None:
         return []
-    return result if isinstance(result, list) else []
+    if not isinstance(result, list):
+        # A quoted empty string is distinct from a trusted empty array.
+        # Record only its type, never the malformed payload itself.
+        shape = "empty_string" if result == "" else type(result).__name__
+        raise OasaApiError("Unexpected polling response", "parse_error", reply_shape=shape)
+    return result
 
 
 # ── Batch helpers ─────────────────────────────────────────────────────────────
@@ -331,8 +351,7 @@ def parse_oasa_date(raw: str) -> str:
     except ImportError:
         from backports.zoneinfo import ZoneInfo
 
-    cleaned = raw.strip()
-    dt_naive = datetime.strptime(cleaned, "%b %d %Y %I:%M:%S:%f%p")
+    dt_naive = parse_local_fix(raw)
     dt_athens = dt_naive.replace(tzinfo=ZoneInfo("Europe/Athens"))
     return dt_athens.astimezone(timezone.utc).isoformat()
 

@@ -21,7 +21,7 @@ function fmtTime(iso){
     const d = new Date(iso);
     if(isNaN(d.getTime())) return iso.substring(11,16)||"—";
     // 24-hour clock, same style as the scheduled times (11:00, 23:00)
-    return d.toLocaleTimeString("el-GR",{hour:"2-digit",minute:"2-digit",hour12:false});
+    return d.toLocaleTimeString("el-GR",{hour:"2-digit",minute:"2-digit",hour12:false,timeZone:"Europe/Athens"});
   }catch(e){ return "—"; }
 }
 function fmtDur(a,b){

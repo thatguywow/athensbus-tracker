@@ -271,6 +271,8 @@ def test_origin_terminus_emitted():
 
 def test_cs_date():
     print("\n7) Ανάλυση CS_DATE (ώρα Αθήνας → UTC)")
+    assert _parse_cs_date("2026-12-18 15:23:06.125").isoformat() == "2026-12-18T13:23:06.125000+00:00"
+    assert _parse_cs_date("2026-12-18 25:23:06.000") is None
     dt = _parse_cs_date("Jul 31 2026 04:03:25:000PM")
     # Ιούλιος = θερινή ώρα Αθήνας (UTC+3) ⇒ 16:03:25 τοπική = 13:03:25 UTC
     ok = dt is not None and dt.hour == 13 and dt.minute == 3 and dt.second == 25

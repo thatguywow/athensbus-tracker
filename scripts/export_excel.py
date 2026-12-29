@@ -384,7 +384,7 @@ def main():
         row = conn.execute(
             "SELECT MAX(service_date) d FROM daily_route_stats"
         ).fetchone()
-        service_date = row["d"] if row and row["d"] else date.today().isoformat()
+        service_date = row["d"] if row and row["d"] else db.athens_service_date()
 
     detail_days = 9999 if args.all else args.days
 

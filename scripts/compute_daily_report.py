@@ -12,7 +12,7 @@ import sys
 from datetime import date, timedelta, datetime, timezone
 
 import db
-from trip_reconstruction_passages import reconstruct_route_day_from_passages as reconstruct_route_day
+from trip_reconstruction_passages import reconstruct_route_day_from_passages as reconstruct_route_day, _passage_source
 from rotation_slots import compute_all_slots
 from audit_day import run_audit, purge_audit
 from purge_details import purge as purge_details
@@ -70,6 +70,7 @@ def main():
     # it (e.g. dep 03:55 → arr 04:49); yesterday's last regular compute ran
     # before they completed, so without this pass they would never be stored
     # on their owner day (today's reconstruction rightly skips them).
+    from trip_reconstruction_passages import OVERLAP_HOURS
     dates_to_compute = [service_date]
     if len(sys.argv) <= 1:   # only for automatic runs, not explicit dates
         try:
@@ -77,7 +78,8 @@ def main():
             athens_hour = datetime.now(ZoneInfo("Europe/Athens")).hour
         except Exception:
             athens_hour = 12
-        if 4 <= athens_hour < 7:
+        # As long as new passages still fall inside yesterday's reading window.
+        if 0 <= athens_hour - db.SERVICE_DAY_START_HOUR < OVERLAP_HOURS:
             prev = (date.fromisoformat(service_date) - timedelta(days=1)).isoformat()
             dates_to_compute.append(prev)
 
@@ -131,17 +133,29 @@ def _routes_needing_recompute(conn, route_codes: list[str],
             WHERE d.route_code IS NULL""", (service_date,)):
         stale.add(r["route_code"])
 
-    # 2. passages recorded after the stored result
+    # 2. SQLite assigns IDs in writer order. Poll timestamps can predate
+    # an already-published report, especially after contention or restart.
+    cursor = conn.execute("SELECT source, passage_id FROM report_cursor WHERE service_date=?",
+                          (service_date,)).fetchone()
+    if cursor is None or cursor["source"] != _passage_source():
+        return list(route_codes)
     qs, qe = passage_query_window(service_date)
+    # Chain adjustments can move a departure on a different route. Rebuild
+    # every route seen for the changed vehicle in this service window so a
+    # previously tightened estimate can also move backwards (or reappear).
+    d0 = date.fromisoformat(service_date)
+    days = [(d0 + timedelta(days=n)).isoformat() for n in (-1, 0, 1)]
     for r in conn.execute(f"""
-            SELECT DISTINCT p.route_code
-            FROM stop_passages p
-            JOIN daily_route_stats d
-              ON d.route_code = p.route_code AND d.service_date = ?
-            WHERE p.passed_at >= ? AND p.passed_at < ?
-              AND p.recorded_at > d.computed_at {m_alias}""",
-            (service_date, qs, qe)):
+            SELECT DISTINCT p.route_code FROM stop_passages p
+            WHERE p.vehicle_no IN (
+                SELECT vehicle_no FROM stop_passages
+                WHERE id > ? AND passed_at >= ? AND passed_at < ? {m_plain}
+            ) AND p.service_date IN (?,?,?)
+              AND p.passed_at >= ? AND p.passed_at < ? {m_alias}""",
+            (cursor["passage_id"], qs, qe, *days, qs, qe)):
         stale.add(r["route_code"])
+    stale.update(r[0] for r in conn.execute(
+        "SELECT route_code FROM report_retry WHERE service_date=?", (service_date,)))
 
     # 3. own-day schedule changed
     for r in conn.execute("""
@@ -154,7 +168,6 @@ def _routes_needing_recompute(conn, route_codes: list[str],
         stale.add(r["route_code"])
 
     # 4. neighbour-day schedule changed AND route active in a boundary zone
-    d0 = date.fromisoformat(service_date)
     neighbours = [(d0 - timedelta(days=1)).isoformat(),
                   (d0 + timedelta(days=1)).isoformat()]
     changed_neighbour: set[str] = set()
@@ -186,6 +199,7 @@ def _compute_one_day(service_date: str, computed_at: str, full: bool = False):
     with db.job_run("compute_daily_report") as run:
         conn = db.get_connection()
         try:
+            frontier = conn.execute("SELECT COALESCE(MAX(id),0) FROM stop_passages").fetchone()[0]
             route_rows  = conn.execute("SELECT route_code FROM routes").fetchall()
             all_codes   = [r["route_code"] for r in route_rows]
 
@@ -209,7 +223,11 @@ def _compute_one_day(service_date: str, computed_at: str, full: bool = False):
 
             for i, rc in enumerate(route_codes, 1):
                 try:
-                    s = reconstruct_route_day(conn, rc, service_date, computed_at)
+                    # Each route is atomic. Never hold the write lock across
+                    # dozens of routes or commit a partial destructive rebuild.
+                    with conn:
+                        conn.execute("BEGIN IMMEDIATE")
+                        s = reconstruct_route_day(conn, rc, service_date, computed_at)
                     total_trips      += s["trips"]
                     total_departures += s["departures"]
                 except Exception as e:
@@ -221,6 +239,8 @@ def _compute_one_day(service_date: str, computed_at: str, full: bool = False):
                     log.info("Trips: %d/%d routes", i, len(route_codes))
             conn.commit()
 
+            failed = set(errors)
+            route_codes = [rc for rc in route_codes if rc not in failed]
             # Chain consistency: an estimate may never contradict a
             # measurement (cross-route, per vehicle). Runs over the WHOLE day
             # and reports which routes it touched, so the incremental pass
@@ -228,15 +248,19 @@ def _compute_one_day(service_date: str, computed_at: str, full: bool = False):
             try:
                 chain = tighten_chain(conn, service_date, computed_at)
                 conn.commit()
-                extra = [rc for rc in chain["routes"] if rc not in set(route_codes)]
+                extra = sorted(set(chain["routes"]) - set(route_codes) - failed)
                 if extra:
                     route_codes = list(route_codes) + extra
             except Exception as e:
-                log.warning("Chain consistency failed (non-fatal): %s", e)
+                conn.rollback()
+                log.warning("Chain consistency failed: %s", e)
+                errors.extend(route_codes)
 
             log.info("Computing rotation slots...")
             slot_stats = compute_all_slots(conn, service_date, computed_at,
-                                           route_codes=route_codes)
+                                           route_codes=route_codes, commit_routes=True)
+            errors.extend(slot_stats["failed"])
+            route_codes = [rc for rc in route_codes if rc not in slot_stats["failed"]]
             conn.commit()
 
             # Data-quality audit: reports impossible results, changes nothing.
@@ -247,6 +271,7 @@ def _compute_one_day(service_date: str, computed_at: str, full: bool = False):
                 audit_counts = run_audit(conn, service_date, computed_at)
                 conn.commit()
             except Exception as e:
+                conn.rollback()
                 log.warning("Audit failed (non-fatal): %s", e)
                 audit_counts = {}
 
@@ -298,7 +323,14 @@ def _compute_one_day(service_date: str, computed_at: str, full: bool = False):
                           computed_at))
                 except Exception as e:
                     log.warning("Stats rollup failed for %s: %s", rc, e)
+                    errors.append(rc)
                 conn.commit()
+            # Publish progress only alongside a durable list of incomplete routes.
+            conn.execute("DELETE FROM report_retry WHERE service_date=?", (service_date,))
+            conn.executemany("INSERT INTO report_retry VALUES (?,?)",
+                             [(service_date, rc) for rc in set(errors)])
+            conn.execute("INSERT OR REPLACE INTO report_cursor VALUES (?,?,?)",
+                         (service_date, _passage_source(), frontier))
             conn.commit()
 
             purged = purge_old_data(conn, RETENTION_DAYS)

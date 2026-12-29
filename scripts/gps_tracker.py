@@ -37,6 +37,7 @@ import logging
 import sys
 import threading
 import time
+from oasa_time import parse_local_fix
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
@@ -45,6 +46,7 @@ sys.path.insert(0, str(Path(__file__).parent))
 import db
 import geo
 import oasa_client as oasa
+from vehicle_classification import normalize_vehicle_no
 
 log = logging.getLogger("gps_tracker")
 
@@ -153,26 +155,35 @@ ARRIVE_TOL_M = 25.0
 EDGE_DEPTH = 3
 
 
-def _parse_cs_date(raw: str) -> datetime | None:
-    """'Jul 31 2026 04:03:25:000PM' (ώρα Αθήνας) → aware UTC datetime."""
+def _parse_cs_date(raw: str, poll_utc=None) -> datetime | None:
+    """Parse Athens wall time. Use the UTC request clock in the repeated hour."""
     try:
-        naive = datetime.strptime(raw.strip(), "%b %d %Y %I:%M:%S:%f%p")
-    except (ValueError, AttributeError):
+        naive = parse_local_fix(raw)
+    except (ValueError, AttributeError, TypeError):
         return None
-    if _ATHENS is not None:
-        return naive.replace(tzinfo=_ATHENS).astimezone(timezone.utc)
-    return naive.replace(tzinfo=timezone.utc)
+    if _ATHENS is None:
+        return naive.replace(tzinfo=timezone.utc)
+    first = naive.replace(tzinfo=_ATHENS).astimezone(timezone.utc)
+    if naive.month in (3,10) and naive.hour == 3:
+        if first.astimezone(_ATHENS).replace(tzinfo=None) != naive:
+            return None
+        if poll_utc is not None:
+            second = naive.replace(tzinfo=_ATHENS,fold=1).astimezone(timezone.utc)
+            if second > first and second <= poll_utc + timedelta(seconds=5):
+                return second
+    return first
 
 
 class RouteGeometry:
     """Πολυγραμμή + θέσεις στάσεων μιας διαδρομής, φορτωμένα μία φορά."""
 
     __slots__ = ("route_code", "shape", "stop_dists", "stop_codes",
-                 "stop_orders", "usable")
+                 "stop_orders", "usable", "unsupported")
 
     def __init__(self, conn, route_code: str, max_snap_m: float = 150.0):
         self.route_code = route_code
         self.usable = False
+        self.unsupported = set()
         self.shape = None
         self.stop_dists: list[float] = []
         self.stop_codes: list[str] = []
@@ -185,22 +196,23 @@ class RouteGeometry:
             return
         offs = conn.execute(
             "SELECT stop_order, stop_code, dist_m, snap_err_m "
-            "FROM stop_shape_offsets WHERE route_code=? ORDER BY dist_m",
+            "FROM stop_shape_offsets WHERE route_code=? ORDER BY stop_order",
             (route_code,)).fetchall()
         if not offs:
             return
         # Μια διαδρομή όπου οι στάσεις δεν κάθονται στην πολυγραμμή δεν είναι
         # αξιόπιστη: καλύτερα να μείνει στην παλιά μέθοδο παρά να βγάλει
         # σίγουρες αλλά λάθος ώρες.
-        worst = max((o["snap_err_m"] for o in offs
-                     if o["snap_err_m"] is not None), default=0.0)
-        if worst > max_snap_m:
-            log.debug("%s: παραλείπεται, snap έως %.0f m", route_code, worst)
+        if not geo.supported_offsets([(o["stop_order"],o["stop_code"],o["dist_m"],o["snap_err_m"])
+                                  for o in offs], max_snap_m):
+            log.debug("%s: unusable or collapsed stop offsets", route_code)
             return
 
         self.shape = geo.RouteShape([(p["lat"], p["lng"]) for p in pts],
                                     dists=[p["dist_m"] for p in pts])
         for o in offs:
+            if o["snap_err_m"] is None:
+                self.unsupported.add(o["stop_order"])
             self.stop_dists.append(o["dist_m"])
             self.stop_codes.append(o["stop_code"])
             self.stop_orders.append(o["stop_order"])
@@ -209,9 +221,9 @@ class RouteGeometry:
         # Γίνεται μόνο αν δεν καταπίνει τη γειτονική στάση — σε πολύ πυκνές
         # αστικές διαδρομές οι πρώτες στάσεις απέχουν λίγες δεκάδες μέτρα.
         if len(self.stop_dists) >= 2:
-            if self.stop_dists[0] + DEPART_EPS_M < self.stop_dists[1]:
+            if self.stop_orders[0] not in self.unsupported and self.stop_dists[0] + DEPART_EPS_M < self.stop_dists[1]:
                 self.stop_dists[0] += DEPART_EPS_M
-            if self.stop_dists[-1] - ARRIVE_TOL_M > self.stop_dists[-2]:
+            if self.stop_orders[-1] not in self.unsupported and self.stop_dists[-1] - ARRIVE_TOL_M > self.stop_dists[-2]:
                 self.stop_dists[-1] -= ARRIVE_TOL_M
         self.usable = True
 
@@ -219,7 +231,7 @@ class RouteGeometry:
         """Στάσεις με d0 < dist <= d1, με τη σειρά."""
         out = []
         for i, d in enumerate(self.stop_dists):
-            if d0 < d <= d1:
+            if d0 < d <= d1 and self.stop_orders[i] not in getattr(self,"unsupported",()):
                 out.append((self.stop_orders[i], self.stop_codes[i], d))
             elif d > d1:
                 break
@@ -238,7 +250,7 @@ class GpsTracker:
         self.geom = geometries
         # (route_code, vehicle) → {"dist", "ts", "seen"}
         self.state: dict[tuple[str, str], dict] = {}
-        self.stats = {"fixes": 0, "dup": 0, "unprojectable": 0,
+        self.stats = {"invalid_date": 0, "fixes": 0, "dup": 0, "unprojectable": 0,
                       "passages": 0, "laps": 0, "gap_skips": 0,
                       "impossible": 0, "origin_recovered": 0, "dwells": 0, "wrong_heading": 0}
 
@@ -248,7 +260,7 @@ class GpsTracker:
         for k in dead:
             del self.state[k]
 
-    def ingest(self, route_code: str, fixes: list[dict]) -> list[dict]:
+    def ingest(self, route_code: str, fixes: list[dict], *, poll_utc=None) -> list[dict]:
         """
         Δέχεται την απάντηση του getBusLocation για μία διαδρομή.
         Επιστρέφει τις νέες διελεύσεις που προέκυψαν.
@@ -261,11 +273,12 @@ class GpsTracker:
         now_mono = time.monotonic()
 
         for f in fixes:
-            veh = str(f.get("VEH_NO") or "").strip()
+            veh = normalize_vehicle_no(f.get("VEH_NO") or "")
             if not veh:
                 continue
-            ts = _parse_cs_date(f.get("CS_DATE") or "")
+            ts = _parse_cs_date(f.get("CS_DATE") or "", poll_utc)
             if ts is None:
+                self.stats["invalid_date"] += 1
                 continue
             try:
                 lat = float(f["CS_LAT"])
@@ -337,6 +350,9 @@ class GpsTracker:
                                 "stop_code":  code,
                                 "stop_order": order,
                                 "vehicle_no": veh,
+                                "anchor": "OriginRecovered",
+                                "gap_s": back,
+                                "snap_err_m": _err,
                                 "passed_at":  datetime.fromtimestamp(
                                     t_end - back, tz=timezone.utc),
                             })
@@ -400,10 +416,15 @@ class GpsTracker:
                             "vehicle_no":  veh,
                             "passed_at":   passed,
                             "dwell_s":     dwell_s,
+                            "anchor": "Dwell" if dwell_s is not None else "Interpolated",
+                            "gap_s": 0.0 if dwell_s is not None else gap_s,
+                            "snap_err_m": _err,
                         })
                         self.stats["passages"] += 1
 
-            moved = prev is not None and (dist - prev["dist"]) >= MIN_ADVANCE_M
+            # The outgoing lap cannot inherit a dwell at the previous
+            # terminal. A backward lap reset also counts as movement.
+            moved = prev is not None and (advance >= MIN_ADVANCE_M or advance < -LAP_RESET_M)
             carry_since = None if (prev is None or moved) else prev.get("stall_since")
             carry_dist = None if (prev is None or moved) else prev.get("stall_dist")
             spd = None
@@ -455,29 +476,22 @@ def stop_type_for(order: int, lo: int, hi: int) -> str:
     return "middle"
 
 
-def write_passages(conn, passages: list[dict], bounds: dict,
-                   recorded_at: str) -> int:
-    """Γράφει διελεύσεις GPS. method='gps' ώστε να ξεχωρίζουν στη σύγκριση."""
-    n = 0
+def passage_rows(passages, bounds):
     for p in passages:
         lo, hi = bounds.get(p["route_code"], (None, None))
         stype = (stop_type_for(p["stop_order"], lo, hi)
                  if lo is not None else "middle")
-        passed_iso = p["passed_at"].isoformat()
-        try:
-            c = conn.execute("""
-                INSERT OR IGNORE INTO stop_passages
-                    (route_code, stop_code, stop_type, stop_order, vehicle_no,
-                     passed_at, service_date, recorded_at, method, dwell_s)
-                VALUES (?,?,?,?,?,?,?,?,'gps',?)
-            """, (p["route_code"], p["stop_code"], stype, p["stop_order"],
-                  p["vehicle_no"], passed_iso,
-                  db.athens_service_date(p["passed_at"]), recorded_at,
-                  p.get("dwell_s")))
-            n += c.rowcount
-        except Exception as e:
-            log.debug("write_passages: %s", e)
-    return n
+        yield (p["route_code"], p["stop_code"], stype, p["stop_order"],
+               p["vehicle_no"], p["passed_at"].isoformat(),
+               db.athens_service_date(p["passed_at"]), "gps", p.get("dwell_s"),
+               p.get("anchor"), p.get("gap_s"), p.get("snap_err_m"))
+
+
+def write_passages(conn, passages: list[dict], bounds: dict,
+                   recorded_at: str) -> int:
+    from passage_spool import INSERT
+    return sum(conn.execute(INSERT, (*row, recorded_at)).rowcount
+               for row in passage_rows(passages, bounds))
 
 
 def route_bounds(conn) -> dict:
@@ -488,7 +502,7 @@ def route_bounds(conn) -> dict:
 
 def run(rate: float = 18.0, duration_s: float | None = None,
         route_codes: list[str] | None = None, store_pings: bool = False,
-        limiter=None, stop_event: threading.Event | None = None):
+        limiter=None, stop_event: threading.Event | None = None, result_q=None, budget=None):
     """
     Βρόχος GPS: round-robin σε όλες τις διαδρομές, με όριο ρυθμού.
 
@@ -535,7 +549,11 @@ def run(rate: float = 18.0, duration_s: float | None = None,
 
             rc = active[i % len(active)]
             i += 1
-            lim.acquire()
+            if budget is not None:
+                if not budget.acquire("gps", stop_event):
+                    break
+            else:
+                lim.acquire()
             # ΜΕΤΡΑΜΕ τα σφάλματα αντί να τα καταπίνουμε. Μαθημένο ακριβά: ο
             # poller του getStopArrivals τυλίγει τα πάντα σε `except Exception:
             # pass`, οπότε το ποσοστό 403 του ήταν ΑΟΡΑΤΟ — και μια «διόρθωση»
@@ -543,27 +561,40 @@ def run(rate: float = 18.0, duration_s: float | None = None,
             # γραμμές να αποτύχουν. Ένας μετρητής που δεν κοιτάς είναι το ίδιο
             # με μετρητή που δεν υπάρχει.
             try:
+                poll_utc = datetime.now(timezone.utc)
                 fixes = oasa.get_bus_location(rc)
             except oasa.OasaApiError as e:
                 errors["total"] += 1
-                if "rate-limited" in str(e):
+                if budget is not None:
+                    budget.record("gps", e.outcome, e.retry_after)
+                if e.outcome == "403":
                     errors["forbidden"] += 1
                 continue
             except Exception:
                 errors["total"] += 1
+                if budget is not None:
+                    budget.record("gps", "unexpected")
+                log.exception("Failed GPS poll for %s", rc)
                 continue
             if not fixes:
+                if budget is not None:
+                    budget.record("gps", "empty")
                 errors["empty"] += 1
                 continue
 
-            new = tracker.ingest(rc, fixes)
-            if new:
+            invalid_before = tracker.stats["invalid_date"]
+            new = tracker.ingest(rc, fixes, poll_utc=poll_utc)
+            if budget is not None:
+                budget.record("gps", "invalid_date" if tracker.stats["invalid_date"] > invalid_before else "ok")
+            if new and result_q is not None:
+                result_q.put(("gps", list(passage_rows(new, bounds))))
+            elif new:
                 written += write_passages(conn, new, bounds, db.now_utc_iso())
 
             if store_pings:
                 polled = db.now_utc_iso()
                 for f in fixes:
-                    ts = _parse_cs_date(f.get("CS_DATE") or "")
+                    ts = _parse_cs_date(f.get("CS_DATE") or "", poll_utc)
                     if ts is None:
                         continue
                     try:
@@ -594,9 +625,8 @@ def run(rate: float = 18.0, duration_s: float | None = None,
     finally:
         try:
             conn.commit()
+        finally:
             conn.close()
-        except Exception:
-            pass
 
     return {**tracker.stats, "written": written, "calls": i,
             "http_403": errors["forbidden"], "api_errors": errors["total"],

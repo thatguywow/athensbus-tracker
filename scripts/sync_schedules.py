@@ -11,7 +11,7 @@ from __future__ import annotations
 import logging
 import sqlite3
 import time as _time
-from datetime import datetime, date, time
+from datetime import datetime, date, time, timezone
 
 import db
 import oasa_client as oasa
@@ -34,13 +34,17 @@ def _dep_key(t_str: str) -> int:
     return h * 60 + m
 
 
+def _day_start_utc(day: str) -> str:
+    """04:00 in Athens on a service date, in the format of `last_synced`."""
+    from zoneinfo import ZoneInfo
+    start = datetime.combine(date.fromisoformat(day), time(db.SERVICE_DAY_START_HOUR),
+                             tzinfo=ZoneInfo("Europe/Athens"))
+    return start.astimezone(timezone.utc).isoformat()
+
+
 def _now_key() -> int:
     """Current Athens time as a service-day key (comparable with _dep_key)."""
-    try:
-        from zoneinfo import ZoneInfo
-        now = datetime.now(ZoneInfo("Europe/Athens"))
-    except Exception:
-        now = datetime.now()
+    now = db.athens_now()
     return _dep_key(now.strftime("%H:%M"))
 
 
@@ -172,7 +176,7 @@ def _pick_variant(conn, routes_for_line, route_type: str, target_date: str):
 def main():
     db.ensure_schema()
     synced_at = db.now_utc_iso()
-    today = date.today().isoformat()
+    today = db.athens_service_date()
 
     with db.job_run("sync_schedules") as run:
         conn = db.get_connection()
@@ -200,6 +204,9 @@ def main():
                     # 0.1s per line costs ~45s once an hour and removes the noise.
                     _time.sleep(DAILY_PACE_SECS)
                     sched = oasa.get_daily_schedule(line_code)
+                    # A 404 arrives as an empty list. It used to end the whole job.
+                    if not isinstance(sched, dict):
+                        raise ValueError("no timetable in the reply")
                 except Exception as e:
                     failed.append(line_code)
                     continue
@@ -221,10 +228,17 @@ def main():
                         seen.add(dep_time)
                         new_times.append((sdd_code, dep_time))
 
+                    # All variants of the direction, because all are replaced
+                    # below. Rows saved before the day began are the timetable
+                    # of the day before and deserve no protection.
+                    same_dir = [r["route_code"] for r in routes_for_line
+                                if r["route_type"] == route["route_type"]]
+                    marks = ",".join("?" * len(same_dir))
                     existing = [r["departure_time"] for r in conn.execute(
                         "SELECT departure_time FROM scheduled_trips "
-                        "WHERE route_code=? AND schedule_date=?",
-                        (route["route_code"], today)).fetchall()]
+                        f"WHERE route_code IN ({marks}) AND schedule_date=? "
+                        "AND last_synced>=?",
+                        (*same_dir, today, _day_start_utc(today))).fetchall()]
 
                     # ── SAFETY NET 1: never wipe a populated day with an empty
                     # feed (transient 403/empty response). Retry next hour.
@@ -262,11 +276,9 @@ def main():
                     # παραλλαγή. Παρατηρήθηκε στη γραμμή 500: το πρόγραμμα
                     # μετακινήθηκε στη διαδρομή 5909 αλλά η 1890 κράτησε τις
                     # παλιές 5 αναχωρήσεις.
-                    same_dir = [r["route_code"] for r in routes_for_line
-                                if r["route_type"] == route["route_type"]]
                     conn.execute(
                         "DELETE FROM scheduled_trips WHERE schedule_date=? "
-                        "AND route_code IN (%s)" % ",".join("?" * len(same_dir)),
+                        f"AND route_code IN ({marks})",
                         [today] + same_dir)
                     for sdd_code, dep_time in new_times:
                         conn.execute(
@@ -284,8 +296,10 @@ def main():
                         )
                         total_inserted += 1
 
+                # Never wait for OASA with the database locked. The poller
+                # gives up after five seconds and loses the crossing.
+                conn.commit()
                 if i % 50 == 0:
-                    conn.commit()
                     log.info("Progress: %d/%d lines", i, len(line_codes))
 
             conn.commit()

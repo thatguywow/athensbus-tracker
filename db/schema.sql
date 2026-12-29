@@ -107,7 +107,12 @@ CREATE TABLE IF NOT EXISTS trip_stop_times (
     stop_order  INTEGER NOT NULL,
     passed_at   TEXT NOT NULL,
     distance_m  REAL,
-    method      TEXT    -- 'interpolated', 'snapped', 'terminus_observed'
+    method      TEXT,   -- 'passage', 'interpolated', 'snapped', 'terminus_observed'
+    -- Raw passage source is NULL when unavailable on historical rows.
+    source_method TEXT,
+    gps_anchor TEXT,
+    gps_gap_s REAL,
+    gps_error_m REAL
 );
 CREATE INDEX IF NOT EXISTS idx_tst_trip ON trip_stop_times(trip_id);
 
@@ -267,9 +272,17 @@ CREATE TABLE IF NOT EXISTS stop_passages (
     -- the origin (order 1) and the terminus (order N). Without stop_order the
     -- terminus row collided with the origin row and was silently dropped by
     -- INSERT OR IGNORE — every lap lost its measured arrival.
-    UNIQUE(route_code, stop_code, stop_order, vehicle_no, passed_at)
+    method TEXT NOT NULL DEFAULT 'disappearance',
+    dwell_s REAL,
+    gps_anchor TEXT,
+    gps_gap_s REAL,
+    gps_error_m REAL,
+    -- Keep independent sensors even if they agree to the microsecond.
+    UNIQUE(route_code, stop_code, stop_order, vehicle_no, passed_at, method)
 );
 CREATE INDEX IF NOT EXISTS idx_passages_route_date ON stop_passages(route_code, service_date);
+-- Reconstruction spans service-day boundaries and filters on UTC time.
+CREATE INDEX IF NOT EXISTS idx_passages_route_time ON stop_passages(route_code, passed_at);
 CREATE INDEX IF NOT EXISTS idx_passages_vehicle ON stop_passages(vehicle_no, service_date);
 -- Finding expired rows must not read the whole table while holding the lock.
 CREATE INDEX IF NOT EXISTS idx_passages_time ON stop_passages(passed_at);
@@ -393,3 +406,16 @@ CREATE TABLE IF NOT EXISTS stop_promotions (
     seen_at     TEXT NOT NULL,
     PRIMARY KEY (route_code, stop_code)
 );
+
+-- Capture an ingestion frontier before computing. Writes committed during
+-- computation always remain eligible for the following cycle.
+CREATE TABLE IF NOT EXISTS report_cursor (
+    service_date TEXT PRIMARY KEY,
+    source TEXT NOT NULL,
+    passage_id INTEGER NOT NULL
+) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS report_retry (
+    service_date TEXT NOT NULL,
+    route_code TEXT NOT NULL,
+    PRIMARY KEY (service_date, route_code)
+) WITHOUT ROWID;

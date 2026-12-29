@@ -42,9 +42,11 @@ from __future__ import annotations
 import json
 import logging
 import statistics
-from datetime import datetime, timedelta
+from bisect import bisect_left, bisect_right
+from datetime import date, datetime, timedelta
 
 import db
+from travel_history import SAMPLE_DAYS, _load_buckets, prior_median
 
 log = logging.getLogger("rotation_slots")
 
@@ -136,13 +138,16 @@ def _time_to_mins(t: str) -> float:
     return _service_mins(int(h)*60 + int(m) + int(sec)/60)
 
 
-def _iso_to_mins_since_midnight(iso: str) -> float:
+def _iso_to_mins_since_midnight(iso: str, owner: date | None = None) -> float:
     try:
         from zoneinfo import ZoneInfo
     except ImportError:
         from backports.zoneinfo import ZoneInfo
     dt = datetime.fromisoformat(iso).astimezone(ZoneInfo("Europe/Athens"))
-    return _service_mins(dt.hour*60 + dt.minute + dt.second/60)
+    minutes = dt.hour*60 + dt.minute + dt.second/60
+    # The boundary arbitration can put 03:57 on today's 04:00 grid
+    # or 04:02 on yesterday's 03:55 grid. Retain the selected owner.
+    return minutes + (dt.date()-owner).days*1440 if owner is not None else _service_mins(minutes)
 
 
 # ── Phase 1: slot count (persistent, accumulated) ────────────────────────────
@@ -172,36 +177,6 @@ def observe_cycle_times(conn, route_code: str, service_date: str) -> list[float]
     return cycles
 
 
-SAMPLE_DAYS = 30   # πόσες ημέρες κρατάμε δείγματα (ίδιο παράθυρο με το retention)
-
-
-def _load_buckets(raw) -> dict[str, list[float]]:
-    """
-    Samples are stored per SERVICE DAY: {"2026-07-25": [39.0, 40.0], ...}.
-
-    Why: compute runs ~96×/day, and the old code APPENDED today's samples on
-    every run. The 200-slot window filled with duplicates of the current day,
-    so the "learned" median was effectively one day old and drifted with every
-    cycle (measured: 40 → 39.5 → 39.2 → 39.1 …). Keying by day makes each run
-    REPLACE that day's bucket, so the median is genuinely multi-day and stable.
-
-    Accepts the legacy flat-list format transparently.
-    """
-    if not raw:
-        return {}
-    try:
-        v = json.loads(raw)
-    except (ValueError, TypeError):
-        return {}
-    if isinstance(v, list):
-        return {"legacy": [float(x) for x in v if isinstance(x, (int, float))]}
-    if isinstance(v, dict):
-        out = {}
-        for k, vals in v.items():
-            if isinstance(vals, list):
-                out[k] = [float(x) for x in vals if isinstance(x, (int, float))]
-        return out
-    return {}
 
 
 def _store_buckets(buckets: dict, service_date: str, todays: list) -> dict:
@@ -486,9 +461,8 @@ def update_route_rotation(conn, route_code: str, service_date: str,
     # same trip, the difference is the real segment time. The median across days
     # gives an accurate offset both for departure back-calculation (origin side)
     # and for arrival estimation (terminus side, as duration − segment).
-    prev = conn.execute("SELECT median_trip_duration_mins FROM route_rotation "
-                        "WHERE route_code=?", (route_code,)).fetchone()
-    known_duration = prev["median_trip_duration_mins"] if prev else None
+    known_duration = prior_median(row["duration_samples"], service_date,
+                                  row["median_trip_duration_mins"]) if row else None
     try:
         _accumulate_segment_times(conn, route_code, service_date, computed_at,
                                   known_duration)
@@ -602,81 +576,53 @@ def align_trips_to_slots(actual_deps: list[float],
     n, m = len(actual_deps), len(scheduled)
     if n == 0 or m == 0:
         return [None]*n
+    # In sorted order, no present or future match needs a cell left of
+    # the current feasible band. Beyond its right end the score stays
+    # constant because skipping a scheduled slot is free. Repeated DST
+    # wall times can put a day out of order. Use full rows in that case.
+    ordered = all(x <= y for seq in (actual_deps,scheduled)
+                  for x,y in zip(seq,seq[1:]))
+    penalty = MAX_LATE_MINS + 1
+    prev, left, right = [0.0], 0, 0
+    trace = []
+    for actual in actual_deps:
+        # Expand by a small margin so subtraction rounding at either
+        # threshold cannot exclude a candidate accepted by match_cost.
+        lo = bisect_left(scheduled,actual-MAX_LATE_MINS-1e-8) if ordered else 0
+        hi = bisect_right(scheduled,actual+MAX_EARLY_MINS+1e-8) if ordered else m
+        prev_left = prev[min(lo,right)-left]
+        current = [prev_left + penalty]
+        steps = bytearray(hi-lo)
+        for j in range(lo,hi):
+            above = prev[j+1-left] if j<right else prev[-1]
+            # Preserve the original tie order: free schedule skip,
+            # then a match, then an unmatched actual.
+            best = current[-1]
+            cost = prev_left + match_cost(actual,scheduled[j])
+            if cost < best:
+                best = cost
+                steps[j-lo] = 1
+            if above+penalty < best:
+                best = above+penalty
+                steps[j-lo] = 2
+            current.append(best)
+            prev_left = above
+        trace.append((lo,steps))
+        prev, left, right = current, lo, hi
 
-    # ΚΑΘΑΡΟ ΚΟΣΤΟΣ ΧΡΟΝΟΥ — «το πλησιέστερο γεμίζει το πλησιέστερο». Καμία
-    # ποινή ποιότητας εδώ· η ποιότητα (κάλυψη) κρίνει ΜΟΝΟ ανταλλαγές στη Φάση 2
-    # (upgrade_slots_by_coverage), ποτέ το ίδιο το γέμισμα. Έτσι μια θέση με
-    # δρομολόγιο εντός ορίων δεν μένει ποτέ κενή.
-    INF = float("inf")
-    SKIP_ACTUAL_COST = MAX_LATE_MINS + 1   # cost of leaving an actual unmatched
-    # dp[i][j] = min cost aligning first i actuals using first j scheduled
-    dp = [[INF]*(m+1) for _ in range(n+1)]
-    back = [[None]*(m+1) for _ in range(n+1)]
-    dp[0][0] = 0.0
-    for j in range(m+1):
-        dp[0][j] = 0.0   # leftover scheduled slots are free
-    # ΚΑΙ η αντίστροφη περίπτωση: «κατανάλωσα i δρομολόγια χωρίς να χρησιμοποιήσω
-    # καμία προγραμματισμένη ώρα». Είναι απολύτως δυνατό — απλώς κοστίζει μία
-    # ποινή ανά αταίριαστο δρομολόγιο. Έμενε INF, κι αυτό ήταν σοβαρό σφάλμα:
-    # η επιλογή «ταίριασμα» απαιτεί dp[i-1][j-1], άρα για j=1 απαιτεί dp[i-1][0].
-    # Με dp[i-1][0]=INF για κάθε i>1, ΜΟΝΟ ΤΟ ΠΡΩΤΟ δρομολόγιο μπορούσε ποτέ να
-    # πάρει την ΠΡΩΤΗ προγραμματισμένη ώρα.
-    #
-    # Το σχήμα: πρώτο δρομολόγιο 04:30, πρώτη προγραμματισμένη ώρα 05:00. Το
-    # 04:30 είναι 30′ νωρίς (κόστος άπειρο) και, επειδή ΑΥΤΟ αποτύγχανε,
-    # δηλητηρίαζε ό,τι ερχόταν μετά: η 05:00 έμενε κενή ενώ δύο δρομολόγια
-    # στέκονταν δίπλα της, το ένα ΑΚΡΙΒΩΣ στην ώρα του (κόστος 0).
-    #
-    # ΜΕΤΡΗΜΕΝΟ σε ολόκληρο το δίκτυο, ημέρα λειτουργίας 2026-08-01
-    # (514 διαδρομές, 11.087 δρομολόγια): +15 ταιριάσματα, 17 διαδρομές
-    # άλλαξαν, σε 15 από αυτές ξεκλείδωσε η ΠΡΩΤΗ θέση της ημέρας. Καμία
-    # διαδρομή δεν έχασε ταίριασμα και η διάμεση απόκλιση έμεινε 1,8′ —
-    # δηλαδή τα νέα ταιριάσματα είναι σωστά, όχι εξαναγκασμένα.
-    for i in range(1, n+1):
-        dp[i][0] = i * SKIP_ACTUAL_COST
-        back[i][0] = ("skip_actual", i-1, 0)
-
-    for i in range(1, n+1):
-        for j in range(1, m+1):
-            # Option A: skip scheduled slot j-1 (no bus served it)
-            if dp[i][j-1] < dp[i][j]:
-                dp[i][j] = dp[i][j-1]
-                back[i][j] = ("skip_sched", i, j-1)
-            # Option B: match actual i-1 to scheduled j-1 (asymmetric cost)
-            cost = match_cost(actual_deps[i-1], scheduled[j-1])
-            if cost != INF:
-                c = dp[i-1][j-1] + cost
-                if c < dp[i][j]:
-                    dp[i][j] = c
-                    back[i][j] = ("match", i-1, j-1)
-            # Option C: actual i-1 matches nothing (penalty)
-            c = dp[i-1][j] + SKIP_ACTUAL_COST
-            if c < dp[i][j]:
-                dp[i][j] = c
-                back[i][j] = ("skip_actual", i-1, j)
-
-    # Backtrack
     assign = [None]*n
-    i, j = n, m
-    # find best j at row n
-    best_j, best_val = m, dp[n][m]
-    for jj in range(m+1):
-        if dp[n][jj] < best_val:
-            best_val, best_j = dp[n][jj], jj
-    j = best_j
-    while i > 0 and j > 0:
-        step = back[i][j]
-        if step is None:
-            i -= 1
-            continue
-        kind = step[0]
-        if kind == "match":
-            assign[step[1]] = step[2]
-            i, j = step[1], step[2]
-        elif kind == "skip_sched":
-            j = step[2]
-        else:  # skip_actual
-            i = step[1]
+    j = m
+    for i in range(n-1,-1,-1):
+        lo, steps = trace[i]
+        j = min(j,lo+len(steps))
+        while j > lo:
+            op = steps[j-1-lo]
+            if op == 2:
+                break
+            j -= 1
+            if op == 1:
+                assign[i] = j
+                break
     return assign
 
 
@@ -709,63 +655,51 @@ def upgrade_slots_by_coverage(assign: list[int | None],
     κάλυψης-στις-θέσεις κατά >περιθώριο, άρα ο βρόχος τερματίζει.
     """
     assign = list(assign)
-    changed = True
-    while changed:
-        changed = False
-        holder = {j: i for i, j in enumerate(assign) if j is not None}
-        for b in range(len(actual_mins)):
+    holder = {j:i for i,j in enumerate(assign) if j is not None}
+    if not holder or len(holder)==len(assign):
+        return assign
+    # Swaps never change which slots are occupied. Precompute candidate
+    # ranges once. Use full clock bounds below, even for an autumn fold.
+    occupied = sorted(holder)
+    clocks = [sched_mins[s] for s in occupied]
+    ordered = all(x<=y for x,y in zip(clocks,clocks[1:]))
+    ranges = [(bisect_left(clocks,t-MAX_LATE_MINS-1e-8),
+               bisect_right(clocks,t+MAX_EARLY_MINS+1e-8)) if ordered else (0,len(clocks))
+              for t in actual_mins]
+    while True:
+        lower = []
+        last = float("-inf")
+        for s in occupied:
+            lower.append(last)
+            last = max(last,actual_mins[holder[s]])
+        upper = [float("inf")]*len(occupied)
+        for k in range(len(occupied)-2,-1,-1):
+            upper[k] = min(upper[k+1],actual_mins[holder[occupied[k+1]]])
+        for b,(left,right) in enumerate(ranges):
             if assign[b] is not None:
                 continue
             best = None
-            for s in range(len(sched_mins)):
-                if match_cost(actual_mins[b], sched_mins[s]) == float("inf"):
+            for k in range(left,right):
+                s = occupied[k]
+                a = holder[s]
+                if (quals[b] <= quals[a]+COVERAGE_SWAP_MARGIN
+                        or not lower[k] <= actual_mins[b] <= upper[k]
+                        or match_cost(actual_mins[b],clocks[k]) == float("inf")):
                     continue
-                a = holder.get(s)
-                if a is None or quals[b] <= quals[a] + COVERAGE_SWAP_MARGIN:
-                    continue
-                lo = max((actual_mins[holder[s2]] for s2 in holder if s2 < s),
-                         default=float("-inf"))
-                hi = min((actual_mins[holder[s2]] for s2 in holder if s2 > s),
-                         default=float("inf"))
-                if not (lo <= actual_mins[b] <= hi):
-                    continue
-                gain = quals[b] - quals[a]
-                if best is None or gain > best[1]:
-                    best = (s, gain, a)
+                gain = quals[b]-quals[a]
+                if best is None or gain>best[1]:
+                    best = (s,gain,a)
             if best:
-                s, _, a = best
-                assign[b], assign[a] = s, None
-                changed = True
+                s,_,a = best
+                assign[b],assign[a] = s,None
+                holder[s] = b
                 break
-    return assign
+        else:
+            return assign
 
 
-def assign_slots(conn, route_code: str, service_date: str,
-                 slot_count: int, computed_at: str) -> dict:
-    # Οι αλλαγές βάρδιας ΞΑΝΑΫΠΟΛΟΓΙΖΟΝΤΑΙ κάθε φορά, άρα οι παλιές πρέπει να
-    # φύγουν πρώτα. Χωρίς αυτό το DELETE, το compute τρέχει ~96 φορές τη μέρα
-    # και ΠΡΟΣΘΕΤΕΙ τις ίδιες αλλαγές σε κάθε πέρασμα: μετρημένα ~2.500
-    # εγγραφές ανά εκτέλεση × 96 = ~240.000 σειρές/ημέρα, για πάντα. Καμία
-    # άλλη διαδρομή του κώδικα δεν άγγιζε ποτέ αυτόν τον πίνακα — ούτε η
-    # reconstruct_route_day_from_passages (καθαρίζει trips/slot_assignments/
-    # vehicle_departures) ούτε η purge_old_data.
-    conn.execute("DELETE FROM slot_handoffs WHERE route_code=? AND service_date=?",
-                 (route_code, service_date))
-
-    grid = build_slot_grid(conn, route_code, service_date, slot_count)
-    if not grid:
-        return {"assigned": 0, "handoffs": 0}
-
-    sched_mins = [_time_to_mins(g["departure_time"]) for g in grid]
-
-    # ALL trips take part in matching — a trip whose departure was never
-    # observed (driver entering past the origin, or a terminal that publishes
-    # no departures) still ran, so excluding it left genuine gaps in the
-    # distribution. Instead we GRADE it: `dep_observed` says whether the
-    # departure rests on an origin-side observation. Estimated ones keep the
-    # slot but store NULL deviation (we do not pretend to know how late it
-    # was) and are dropped if the estimate lands absurdly far from the slot.
-    trip_rows = conn.execute("""
+def slot_candidates(conn, route_code: str, service_date: str):
+    return conn.execute("""
         SELECT t.id, t.vehicle_no, t.started_at, t.ended_at,
                t.terminus_arrived_at,
                -- πόσο της διαδρομής παρακολουθήσαμε (για τη λύση ισοπαλιών)
@@ -784,6 +718,38 @@ def assign_slots(conn, route_code: str, service_date: str,
         ORDER BY t.started_at
     """, (route_code, service_date)).fetchall()
 
+
+def assign_slots(conn, route_code: str, service_date: str,
+                 slot_count: int, computed_at: str) -> dict:
+    # Οι αλλαγές βάρδιας ΞΑΝΑΫΠΟΛΟΓΙΖΟΝΤΑΙ κάθε φορά, άρα οι παλιές πρέπει να
+    # φύγουν πρώτα. Χωρίς αυτό το DELETE, το compute τρέχει ~96 φορές τη μέρα
+    # και ΠΡΟΣΘΕΤΕΙ τις ίδιες αλλαγές σε κάθε πέρασμα: μετρημένα ~2.500
+    # εγγραφές ανά εκτέλεση × 96 = ~240.000 σειρές/ημέρα, για πάντα. Καμία
+    # άλλη διαδρομή του κώδικα δεν άγγιζε ποτέ αυτόν τον πίνακα — ούτε η
+    # reconstruct_route_day_from_passages (καθαρίζει trips/slot_assignments/
+    # vehicle_departures) ούτε η purge_old_data.
+    conn.execute("DELETE FROM slot_handoffs WHERE route_code=? AND service_date=?",
+                 (route_code, service_date))
+
+    # Chain adjustments may request a new assignment without rebuilding
+    # every trip. Remove old holders before replacing this route's grid.
+    conn.execute("DELETE FROM slot_assignments WHERE route_code=? AND service_date=?",
+                 (route_code, service_date))
+    grid = build_slot_grid(conn, route_code, service_date, slot_count)
+    if not grid:
+        return {"assigned": 0, "handoffs": 0}
+
+    sched_mins = [_time_to_mins(g["departure_time"]) for g in grid]
+
+    # ALL trips take part in matching — a trip whose departure was never
+    # observed (driver entering past the origin, or a terminal that publishes
+    # no departures) still ran, so excluding it left genuine gaps in the
+    # distribution. Instead we GRADE it: `dep_observed` says whether the
+    # departure rests on an origin-side observation. Estimated ones keep the
+    # slot but store NULL deviation (we do not pretend to know how late it
+    # was) and are dropped if the estimate lands absurdly far from the slot.
+    trip_rows = slot_candidates(conn, route_code, service_date)
+
     if not trip_rows:
         return {"assigned": 0, "handoffs": 0}
 
@@ -791,7 +757,8 @@ def assign_slots(conn, route_code: str, service_date: str,
     # κορυφή). Το dep_observed ΒΑΘΜΟΛΟΓΕΙ — δεν αποκλείει: ένα δρομολόγιο που
     # πιάσαμε στα μισά εξυπηρέτησε τη θέση του, απλώς δεν είδαμε την αρχή. Το
     # να το εξορίζαμε άφηνε 215 θέσεις κενές σε μία μέρα.
-    actual_mins = [_iso_to_mins_since_midnight(t["started_at"]) for t in trip_rows]
+    owner = date.fromisoformat(service_date)
+    actual_mins = [_iso_to_mins_since_midnight(t["started_at"], owner) for t in trip_rows]
 
     # ΦΑΣΗ 1 — γέμισμα κατά χρόνο: το πλησιέστερο γεμίζει το πλησιέστερο.
     assignment = align_trips_to_slots(actual_mins, sched_mins)
@@ -934,7 +901,7 @@ def update_slot_definitions(conn, route_code: str, service_date: str,
 # ── orchestration ────────────────────────────────────────────────────────────
 
 def compute_all_slots(conn, service_date: str, computed_at: str,
-                      route_codes: list[str] | None = None) -> dict:
+                      route_codes: list[str] | None = None, *, commit_routes=False) -> dict:
     """
     Slot computation is per route, so an incremental caller may pass the subset
     whose inputs changed; the rest keep their (identical) stored assignments.
@@ -947,9 +914,12 @@ def compute_all_slots(conn, service_date: str, computed_at: str,
         routes = [{"route_code": rc} for rc in route_codes]
     n_patterns = n_assigned = n_handoffs = 0
 
+    failed = set()
     for r in routes:
         rc = r["route_code"]
         try:
+            if commit_routes:
+                conn.execute("BEGIN IMMEDIATE")
             rot = update_route_rotation(conn, rc, service_date, computed_at)
             if rot:
                 n_patterns += 1
@@ -974,15 +944,22 @@ def compute_all_slots(conn, service_date: str, computed_at: str,
                     "WHERE route_code=? AND schedule_date=?",
                     (rc, service_date)).fetchone()["c"]
                 if not n_sched:
+                    if commit_routes:
+                        conn.commit()
                     continue
                 slot_count = 1
             result = assign_slots(conn, rc, service_date, slot_count, computed_at)
+            update_slot_definitions(conn, rc, service_date, slot_count, computed_at)
+            if commit_routes:
+                conn.commit()
             n_assigned += result["assigned"]
             n_handoffs += result["handoffs"]
-            update_slot_definitions(conn, rc, service_date, slot_count, computed_at)
         except Exception as e:
+            if commit_routes:
+                conn.rollback()
+            failed.add(rc)
             log.warning("Slot computation failed for route %s: %s", rc, e)
         conn.commit()                   # short transactions, the poller writes too
 
     build_vehicle_activity(conn, service_date, computed_at)
-    return {"patterns": n_patterns, "assigned": n_assigned, "handoffs": n_handoffs}
+    return {"failed": failed, "patterns": n_patterns, "assigned": n_assigned, "handoffs": n_handoffs}

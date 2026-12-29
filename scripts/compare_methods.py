@@ -33,6 +33,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).parent))
 
 import db
+from event_alignment import align
 
 # Δύο διελεύσεις της ίδιας στάσης/οχήματος πιο κοντά από αυτό θεωρούνται η ΙΔΙΑ
 # φυσική διέλευση, ιδωμένη από τις δύο μεθόδους. Πιο μακριά, είναι άλλη βόλτα.
@@ -142,23 +143,14 @@ def agreement(conn, service_date: str, win=(None, None)):
             only_dis += len(d); continue
         if not d:
             only_gps += len(g); continue
-        used = set()
-        for dt in d:
-            best, best_i = None, None
-            for i, gt in enumerate(g):
-                if i in used:
-                    continue
-                diff = (gt - dt).total_seconds()
-                if abs(diff) <= MATCH_WINDOW_S and (best is None or abs(diff) < abs(best)):
-                    best, best_i = diff, i
-            if best is None:
-                only_dis += 1
-            else:
-                used.add(best_i)
-                deltas.append(best)
-                per_route[key[0]].append(best)
-                matched += 1
-        only_gps += len(g) - len(used)
+        pairs = align([t.timestamp() for t in g], [t.timestamp() for t in d], MATCH_WINDOW_S)
+        only_dis += len(d) - len(pairs)
+        only_gps += len(g) - len(pairs)
+        matched += len(pairs)
+        for i, j in pairs:
+            delta = (g[i]-d[j]).total_seconds()
+            deltas.append(delta)
+            per_route[key[0]].append(delta)
 
     print(f"ζεύγη που ταιριάχτηκαν: {matched}")
     print(f"μόνο GPS: {only_gps}    μόνο εξαφάνιση: {only_dis}")

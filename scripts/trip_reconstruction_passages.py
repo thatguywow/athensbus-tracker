@@ -26,6 +26,8 @@ Produces the SAME rows as the GPS reconstruct_route_day:
 from __future__ import annotations
 
 import logging
+from travel_history import prior_median
+from event_alignment import align
 from collections import defaultdict
 from datetime import datetime, timedelta, timezone, date
 try:
@@ -63,7 +65,12 @@ LOOP_MIN_DURATION_FRACTION = 0.7   # Ο κανόνας στάθμευσης αν
                                    # από μηδενισμό), το δίχτυ ΔΕΝ ενεργεί — οι
                                    # διάρκειες μένουν όπως μετρήθηκαν.
 TRIP_GAP_MINUTES = 25   # gap between consecutive passages that splits trips
-OVERLAP_HOURS    = 3    # read past the 04:00 day end so 04:00-crossing trips stay whole
+# Both neighbouring days must read enough around 04:00 to cut the same run of a
+# bus into the same trips. Otherwise they disagree on the departure, and one
+# crossing ends up in trips of both days. With 45 minutes before and 3 hours
+# after, that happened when the bus kept running through 04:00.
+LEAD_HOURS       = 6    # read before the 04:00 start
+OVERLAP_HOURS    = 5    # read past the 04:00 end so 04:00-crossing trips stay whole
 MIN_DURATION_FRACTION = 0.3   # arrival implying < 30% of typical duration → incomplete
 BOUNDARY_ZONE_MINS = 20  # departures within ±20' of 04:00: owner day decided by
                          # whichever day's SCHEDULE has the nearest slot (a 03:55
@@ -79,14 +86,29 @@ def _parse(iso: str) -> datetime:
 
 def _stop_distances(conn, route_code: str) -> dict:
     """
-    #15 DIST: cumulative metres along the route for each stop_order.
+    Cumulative metres along the route for each stop_order.
 
-    Interpolating on stop ORDER assumes every interval is equally long. In
-    reality two stops can be 200 m apart downtown and 2 km apart on an avenue,
-    so an order-based fit or pace mis-places the projection badly on routes with
-    uneven spacing. Straight-line distance between consecutive stops is a much
-    better x-axis, and the coordinates are already in our stops table.
+    Prefers real polyline distances from `stop_shape_offsets` (when synced and
+    without broken snaps), because straight-line chords between stops
+    under-measure routes by ~9% on average (up to 23.4%). Falls back to
+    straight-line chords from `stops` when shapes are unavailable.
     """
+    try:
+        shape_rows = conn.execute(
+            "SELECT stop_order, dist_m, snap_err_m FROM stop_shape_offsets "
+            "WHERE route_code=? ORDER BY stop_order",
+            (route_code,),
+        ).fetchall()
+        if shape_rows and all(
+            r["snap_err_m"] is None or float(r["snap_err_m"]) <= 150.0
+            for r in shape_rows
+        ):
+            out = {r["stop_order"]: float(r["dist_m"]) for r in shape_rows}
+            if out and max(out.values()) > 0:
+                return out
+    except Exception:
+        pass
+
     rows = conn.execute(
         "SELECT stop_order, lat, lng FROM stops WHERE route_code=? "
         "ORDER BY stop_order", (route_code,)).fetchall()
@@ -157,7 +179,7 @@ def _sched_datetimes(conn, route_code: str, sched_date: str) -> list[datetime]:
     out = []
     try:
         rows = conn.execute(
-            "SELECT departure_time FROM scheduled_trips "
+            "SELECT DISTINCT departure_time FROM scheduled_trips "
             "WHERE route_code=? AND schedule_date=?",
             (route_code, sched_date)).fetchall()
     except Exception:
@@ -165,15 +187,24 @@ def _sched_datetimes(conn, route_code: str, sched_date: str) -> list[datetime]:
     d0 = date.fromisoformat(sched_date)
     for r in rows:
         t = r["departure_time"]
-        try:
-            h, m = int(t[:2]), int(t[3:5])
-        except (ValueError, TypeError):
+        if not isinstance(t, str):
             continue
+        parts = t.split(":")
+        if len(parts) not in (2, 3) or not all(len(p)==2 and p.isdecimal() for p in parts):
+            continue
+        h, m = map(int, parts[:2])
+        second = int(parts[2]) if len(parts)==3 else 0
         d = d0 + timedelta(days=1) if h < 4 else d0
-        if _ATHENS is not None:
-            out.append(datetime(d.year, d.month, d.day, h, m, tzinfo=_ATHENS))
-        else:
-            out.append(datetime(d.year, d.month, d.day, h, m, tzinfo=timezone.utc))
+        if not (0 <= h < 24 and 0 <= m < 60 and 0 <= second < 60):
+            continue
+        zone = _ATHENS or timezone.utc
+        local = datetime(d.year, d.month, d.day, h, m, second, tzinfo=zone)
+        # Repeated autumn times may denote either instant. Spring's
+        # nonexistent times must not invent a slot on the other day.
+        for fold in (0, 1):
+            instant = local.replace(fold=fold).astimezone(timezone.utc)
+            if instant.astimezone(zone).fold == fold and instant.astimezone(zone) == local:
+                out.append(instant)
     return out
 
 
@@ -195,7 +226,7 @@ def _nearest_secs(dts: list[datetime], t: datetime):
     return best
 
 
-def _boundary_zone_mins(conn, route_code: str, sched_date: str) -> float:
+def _boundary_zone_mins(dts: list[datetime]) -> float:
     """
     #6: how far from 04:00 the ownership arbitration still applies.
 
@@ -204,7 +235,6 @@ def _boundary_zone_mins(conn, route_code: str, sched_date: str) -> float:
     to yesterday's 03:55 slot, yet it fell outside the zone and was judged by
     clock time alone. The zone now scales with the route's own headway.
     """
-    dts = _sched_datetimes(conn, route_code, sched_date)
     if len(dts) < 3:
         return BOUNDARY_ZONE_MINS
     times = sorted(dts)
@@ -218,8 +248,7 @@ def _boundary_zone_mins(conn, route_code: str, sched_date: str) -> float:
     return min(max(BOUNDARY_ZONE_MINS, headway * 0.5), MAX_BOUNDARY_ZONE_MINS)
 
 
-def _boundary_owner_is_this_day(conn, route_code: str, started_dt: datetime,
-                                this_date: str, other_date: str,
+def _boundary_owner_is_this_day(started_dt, boundary, this_schedule, other_schedule,
                                 default_this: bool) -> bool:
     """
     For a departure near the 04:00 boundary, the trip belongs to the day whose
@@ -228,8 +257,12 @@ def _boundary_owner_is_this_day(conn, route_code: str, started_dt: datetime,
     both days' reconstructions reach the same verdict (no duplicates, no gaps).
     Falls back to the actual-departure rule when either schedule is missing.
     """
-    mine = _nearest_secs(_sched_datetimes(conn, route_code, this_date), started_dt)
-    theirs = _nearest_secs(_sched_datetimes(conn, route_code, other_date), started_dt)
+    # The wider of the two headways must apply on BOTH sides of 04:00.
+    zone = max(_boundary_zone_mins(this_schedule), _boundary_zone_mins(other_schedule))
+    if abs(started_dt - boundary) > timedelta(minutes=zone):
+        return default_this
+    mine = _nearest_secs(this_schedule, started_dt)
+    theirs = _nearest_secs(other_schedule, started_dt)
     if mine is None or theirs is None:
         return default_this
     if mine == theirs:
@@ -409,7 +442,7 @@ def passage_query_window(service_date: str) -> tuple[str, str]:
     """
     start_bound, end_bound = _athens_window(service_date)
     day_start, day_end = _parse(start_bound), _parse(end_bound)
-    return ((day_start - timedelta(minutes=BOUNDARY_ZONE_MINS + 10)).isoformat(),
+    return ((day_start - timedelta(hours=LEAD_HOURS)).isoformat(),
             (day_end + timedelta(hours=OVERLAP_HOURS)).isoformat())
 
 
@@ -421,9 +454,10 @@ def boundary_zone_windows(service_date: str) -> list[tuple[str, str]]:
     """
     start_bound, end_bound = _athens_window(service_date)
     ds, de = _parse(start_bound), _parse(end_bound)
-    bz = timedelta(minutes=BOUNDARY_ZONE_MINS + 10)
-    return [((ds - bz).isoformat(), (ds + bz).isoformat()),
-            ((de - bz).isoformat(), (de + bz).isoformat())]
+    bz = timedelta(minutes=MAX_BOUNDARY_ZONE_MINS)
+    tail = timedelta(hours=OVERLAP_HOURS)
+    return [((ds - bz).isoformat(), (ds + bz + tail).isoformat()),
+            ((de - bz).isoformat(), (de + tail).isoformat())]
 
 
 def _passage_source() -> str:
@@ -470,30 +504,129 @@ _DEDUP_WINDOW_S = 900.0
 
 def _dedup_prefer_gps(rows: list[dict]) -> list[dict]:
     """Κρατά τη GPS εκδοχή όταν οι δύο μέθοδοι περιγράφουν την ίδια διέλευση."""
-    gps = [r for r in rows if r.get("method") == "gps"]
-    if not gps:
+    if not any(r.get("method") == "gps" for r in rows):
         return rows
-    by_key: dict[tuple, list[datetime]] = defaultdict(list)
-    for r in gps:
-        by_key[(r["vehicle_no"], r["stop_order"])].append(_parse(r["passed_at"]))
-
-    out = []
-    for r in rows:
-        if r.get("method") == "gps":
-            out.append(r)
+    # The caller selects one route. Require the physical code and its
+    # occurrence, since a shared terminal can occur at both ends of a lap.
+    buckets = defaultdict(lambda: ([], []))
+    for index, row in enumerate(rows):
+        if not row.get("stop_code"):
             continue
-        t = _parse(r["passed_at"])
-        near = by_key.get((r["vehicle_no"], r["stop_order"]), ())
-        if any(abs((t - g).total_seconds()) <= _DEDUP_WINDOW_S for g in near):
-            continue          # το GPS ήδη περιγράφει αυτή τη διέλευση
-        out.append(r)
+        key = (row["vehicle_no"], row["stop_code"], row["stop_order"])
+        side = 0 if row.get("method") == "gps" else 1
+        buckets[key][side].append((_parse(row["passed_at"]).timestamp(), index))
+
+    paired = set()
+    for gps, other in buckets.values():
+        if not gps or not other:
+            continue
+        gps.sort()
+        other.sort()
+        for _, j in align([t for t, _ in gps], [t for t, _ in other], _DEDUP_WINDOW_S):
+            paired.add(other[j][1])
+    out = [row for i, row in enumerate(rows) if i not in paired]
     out.sort(key=lambda r: (r["vehicle_no"], r["passed_at"], -r["stop_order"]))
     return out
 
 
+def _departure_cluster(conn, trip, route, lo, hi, duration):
+    """Separate an early prediction from the departure after a different run.
+
+    Sparse feeds sometimes predict the next service while the bus is still
+    on a different route. Only detach a prefix of disappearance predictions
+    if another route has independent evidence of arrival during the gap.
+    The original observations always remain in stop_passages.
+    """
+    if not duration or len(trip) < 3 or hi - lo < 8:
+        return trip
+    edge = lo + 3
+    if trip[0]["stop_order"] > edge or trip[-1]["stop_order"] < hi - 3:
+        return trip
+    if any(p["method"] != "disappearance" for p in trip):
+        return trip
+    candidates = []
+    for i, current in enumerate(trip[1:], 1):
+        if current["stop_order"] > edge:
+            break
+        prev = trip[i-1]
+        gap = (_parse(current["passed_at"]) - _parse(prev["passed_at"])).total_seconds()
+        if gap >= 8 * 60:
+            candidates.append(i)
+    for i in reversed(candidates):
+        start = _parse(trip[i]["passed_at"])
+        elapsed = (_parse(trip[-1]["passed_at"]) - start).total_seconds() / 60
+        if elapsed < duration * 0.5:
+            continue
+        # The previous route's terminal cluster must lie inside the gap.
+        # Require distinct physical stops, not repeated reports of one stop.
+        seen = {}
+        evidence = conn.execute("""
+            SELECT route_code,stop_code,passed_at FROM stop_passages
+            WHERE vehicle_no=? AND service_date BETWEEN ? AND ?
+              AND passed_at>? AND passed_at<=? AND route_code<>?
+              AND stop_type IN ('near_terminus','terminus')
+              AND COALESCE(method,'disappearance')='disappearance'
+            ORDER BY passed_at DESC
+        """, (trip[0]["vehicle_no"],
+              (_parse(trip[i-1]["passed_at"]).date()-timedelta(days=1)).isoformat(),
+              (start.date()+timedelta(days=1)).isoformat(),
+              trip[i-1]["passed_at"], trip[i]["passed_at"], route))
+        for other, stop, stamp in evidence:
+            current_time = _parse(stamp)
+            later = seen.get(other)
+            seen[other] = (stop, current_time)
+            if not later or later[0] == stop or later[1] - current_time > timedelta(minutes=8):
+                continue
+            log.debug("Separated %d early predictions for %s on %s before %s after route %s",
+                      i, trip[0]["vehicle_no"], route, trip[i]["passed_at"], other)
+            return trip[i:]
+    return trip
+
+
+def align_stop_orders(rows, stops):
+    """Align a shifted block of historical stops with the geometry in use.
+
+    Keep exact matches. Two distinct physical stop codes must corroborate
+    the same local shift. Never guess which occurrence of a loop stop was
+    intended, or alter the source observations.
+    """
+    by_code = defaultdict(list)
+    for order, code in stops:
+        by_code[code].append(order)
+    shifts = defaultdict(set)
+    for row in rows:
+        opts = by_code.get(row["stop_code"], ())
+        old = row["stop_order"]
+        if len(opts) == 1 and opts[0] != old:
+            shifts[opts[0]-old].add((old, row["stop_code"]))
+    if not shifts:
+        return rows
+    mapping = {}
+    for shift, candidates in shifts.items():
+        for old, code in candidates:
+            if any(other != code and 0 < abs(old-o) <= 3 for o, other in candidates):
+                mapping[old,code] = old+shift
+    if not mapping:
+        return rows
+    fixed = []
+    for row in rows:
+        new = mapping.get((row["stop_order"], row["stop_code"]))
+        fixed.append(dict(row, stop_order=new) if new is not None else row)
+    # Restore the arrival-before-departure tie break after alignment.
+    fixed.sort(key=lambda r: (r["vehicle_no"], r["passed_at"], -r["stop_order"]))
+    return fixed
+
+
+def _endpoint_hit(trip, order):
+    """Prefer a GPS passage over a prediction at the same stop occurrence."""
+    return min((p for p in trip if p["stop_order"] == order),
+               key=lambda p: p.get("method") != "gps", default=None)
+
+
 def reconstruct_route_day_from_passages(conn, route_code: str, service_date: str,
                                         computed_at: str,
-                                        source: str | None = None) -> dict:
+                                        source: str | None = None,
+                                        terminal_prior=None) -> dict:
     """Reconstruct trips for one route/day from stop_passages. Idempotent."""
     source = source or _passage_source()
     # ── cleanup (same contract as GPS version) ──
@@ -537,9 +670,10 @@ def reconstruct_route_day_from_passages(conn, route_code: str, service_date: str
     # stops (boarding, city-centre traffic), which pushed departures too late
     # and made durations look shorter than reality — visible on 421 inbound.
     distances = _stop_distances(conn, route_code)
-    segments = {r["stop_order"]: r["median_mins"] for r in conn.execute(
-        "SELECT stop_order, median_mins FROM segment_times "
-        "WHERE route_code=? AND median_mins IS NOT NULL", (route_code,))}
+    segments = {r["stop_order"]: prior_median(r["samples"], service_date, r["median_mins"])
+                for r in conn.execute(
+                    "SELECT stop_order, median_mins, samples FROM segment_times "
+                    "WHERE route_code=? AND median_mins IS NOT NULL", (route_code,))}
 
     loop_mid = None
     term_row = conn.execute("""
@@ -567,16 +701,11 @@ def reconstruct_route_day_from_passages(conn, route_code: str, service_date: str
     mid = (lo + hi) / 2.0
 
     # persistent route duration (for backward extrapolation when origin unseen)
-    route_duration = None
-    try:
-        row = conn.execute(
-            "SELECT median_trip_duration_mins FROM route_rotation WHERE route_code=?",
-            (route_code,)
-        ).fetchone()
-        if row and row["median_trip_duration_mins"]:
-            route_duration = float(row["median_trip_duration_mins"])
-    except Exception:
-        pass
+    row = conn.execute(
+        "SELECT median_trip_duration_mins, duration_samples FROM route_rotation WHERE route_code=?",
+        (route_code,)).fetchone()
+    route_duration = prior_median(row["duration_samples"], service_date,
+                                  row["median_trip_duration_mins"]) if row else None
 
     # Read passages in an EXTENDED window: the service day plus a few hours past
     # its 04:00 end, so a trip that departs before 04:00 but finishes after it
@@ -588,9 +717,8 @@ def reconstruct_route_day_from_passages(conn, route_code: str, service_date: str
     start_bound, end_bound = _athens_window(service_date)
     day_start, day_end = _parse(start_bound), _parse(end_bound)
     # Query extends past BOTH edges: after the end (so 04:00-crossing trips stay
-    # whole) and slightly before the start (so a boundary-zone trip departing
-    # e.g. 03:55 can be assembled whole here too, in case the schedule assigns
-    # it to this day).
+    # whole) and before the start (so runs around 04:00 are split into the same
+    # trips as on the previous day, and only the owner is left to decide).
     query_start, query_end = passage_query_window(service_date)
     # COALESCE: οι σειρές που γράφτηκαν πριν προστεθεί η στήλη `method` έχουν
     # NULL και είναι, εξ ορισμού, της κλασικής μεθόδου.
@@ -601,7 +729,7 @@ def reconstruct_route_day_from_passages(conn, route_code: str, service_date: str
     }[source]
     rows = conn.execute(f"""
         SELECT vehicle_no, stop_code, stop_order, passed_at,
-               COALESCE(method,'disappearance') AS method
+               COALESCE(method,'disappearance') AS method, gps_anchor, gps_gap_s, gps_error_m
         FROM stop_passages
         WHERE route_code=? AND passed_at>=? AND passed_at<? {method_sql}
         -- Tie-break on stop_order DESC: on a loop route the arrival (order N)
@@ -612,6 +740,9 @@ def reconstruct_route_day_from_passages(conn, route_code: str, service_date: str
     """, (route_code, query_start, query_end)).fetchall()
 
     rows = [dict(r) for r in rows if r["stop_order"] is not None]
+    if rows:
+        rows = align_stop_orders(rows, conn.execute(
+            "SELECT stop_order, stop_code FROM stops WHERE route_code=?", (route_code,)))
     if source == "both":
         rows = _dedup_prefer_gps(rows)
 
@@ -622,8 +753,21 @@ def reconstruct_route_day_from_passages(conn, route_code: str, service_date: str
     n_trips = n_departures = 0
     distinct_vehicles = set()
 
+    zone = timedelta(minutes=MAX_BOUNDARY_ZONE_MINS)
+    schedules = {}
+
+    def schedule(offset):
+        if offset not in schedules:
+            day = date.fromisoformat(service_date) + timedelta(days=offset)
+            schedules[offset] = _sched_datetimes(conn, route_code, day.isoformat())
+        return schedules[offset]
+
     for vehicle_no, plist in by_vehicle.items():
         vehicle_trips = _split_trips(plist, route_duration, loop_mid, span=hi - lo)
+        # Leaves a run with any GPS crossing as it is. So a run without GPS is the
+        # same whether or not other buses have GPS.
+        vehicle_trips = [_departure_cluster(conn, t, route_code, lo, hi, route_duration)
+                         for t in vehicle_trips]
         for _ti, trip in enumerate(vehicle_trips):
             if not trip:
                 continue
@@ -659,7 +803,7 @@ def reconstruct_route_day_from_passages(conn, route_code: str, service_date: str
             last_dt = _parse(trip[-1]["passed_at"])
 
             # ── DEPARTURE ──
-            origin_hit = next((p for p in trip if p["stop_order"] == lo), None)
+            origin_hit = _endpoint_hit(trip, lo)
 
             # LOOP DWELL: on a loop route the origin stop IS the terminus stop,
             # so the passage recorded at `lo` is the TERMINAL EVENT — the bus
@@ -673,7 +817,10 @@ def reconstruct_route_day_from_passages(conn, route_code: str, service_date: str
             # right away, so nothing changes there.
             dwell_applied = False
             terminal_event_dt = None
-            if loop_mid is not None and origin_hit and origin_side:
+            # GPS origin crossings already encode the pull-away. Later points
+            # three minutes into a journey are not evidence of parking.
+            if (loop_mid is not None and origin_hit and origin_side
+                    and origin_hit["method"] != "gps"):
                 oh_dt = _parse(origin_hit["passed_at"])
                 later = [(o, t) for o, t in origin_side
                          if t > oh_dt + timedelta(minutes=LOOP_DWELL_MINS)]
@@ -733,7 +880,7 @@ def reconstruct_route_day_from_passages(conn, route_code: str, service_date: str
                 started_dt = first_dt
 
             # ── ARRIVAL ──
-            term_hit = next((p for p in trip if p["stop_order"] == hi), None)
+            term_hit = _endpoint_hit(trip, hi)
             if term_hit:
                 terminus_dt = _parse(term_hit["passed_at"])
             elif len(term_side) >= 2:
@@ -764,6 +911,14 @@ def reconstruct_route_day_from_passages(conn, route_code: str, service_date: str
                     terminus_dt = None
             else:
                 terminus_dt = None   # incomplete — never observed finishing
+
+            # Offline comparison hook. Only retime an existing forecast-based
+            # estimate. Preserve the normal next-lap, sanity and chain guards.
+            if (source == "disappearance" and terminal_prior is not None
+                    and term_hit is None and terminus_dt is not None):
+                candidate = terminal_prior(route_code, vehicle_no, trip)
+                if candidate is not None and candidate >= last_dt:
+                    terminus_dt = candidate
 
             # Cap on ESTIMATES only: an extrapolated arrival that runs past the
             # vehicle's next observed passage produced the "arrives 07:13 but
@@ -801,7 +956,8 @@ def reconstruct_route_day_from_passages(conn, route_code: str, service_date: str
             # the route's typical duration) is a withdrawal artifact — the
             # vehicle vanished and its terminus prediction was misread as a
             # passage. Mark incomplete ("—") instead of showing a fake Λήξη.
-            if terminus_dt and route_duration:
+            if (terminus_dt and route_duration
+                    and not (term_hit and term_hit["method"] == "gps")):
                 dur_mins = (terminus_dt - started_dt).total_seconds() / 60
                 if dur_mins < MIN_DURATION_FRACTION * route_duration:
                     terminus_dt = None
@@ -811,19 +967,13 @@ def reconstruct_route_day_from_passages(conn, route_code: str, service_date: str
             # boundary (±BOUNDARY_ZONE_MINS), the day whose schedule has the
             # nearest slot wins — so a delayed 03:55 slot leaving 04:05 stays on
             # yesterday, and an early 04:00 slot leaving 03:57 moves to today.
-            zone = timedelta(minutes=_boundary_zone_mins(conn, route_code,
-                                                         service_date))
             in_day = day_start <= started_dt < day_end
             if abs(started_dt - day_end) <= zone:
-                nxt = (date.fromisoformat(service_date) + timedelta(days=1)).isoformat()
                 keep = _boundary_owner_is_this_day(
-                    conn, route_code, started_dt, service_date, nxt,
-                    default_this=in_day)
+                    started_dt, day_end, schedule(0), schedule(1), default_this=in_day)
             elif abs(started_dt - day_start) <= zone:
-                prv = (date.fromisoformat(service_date) - timedelta(days=1)).isoformat()
                 keep = _boundary_owner_is_this_day(
-                    conn, route_code, started_dt, service_date, prv,
-                    default_this=in_day)
+                    started_dt, day_start, schedule(0), schedule(-1), default_this=in_day)
             else:
                 keep = in_day
             if not keep:
@@ -848,10 +998,11 @@ def reconstruct_route_day_from_passages(conn, route_code: str, service_date: str
             for p in trip:
                 conn.execute("""
                     INSERT INTO trip_stop_times
-                        (trip_id, stop_code, stop_order, passed_at, distance_m, method)
-                    VALUES (?,?,?,?,?,?)
+                        (trip_id, stop_code, stop_order, passed_at, distance_m, method, source_method,
+                         gps_anchor, gps_gap_s, gps_error_m)
+                    VALUES (?,?,?,?,?,?,?,?,?,?)
                 """, (trip_id, p["stop_code"], p["stop_order"], p["passed_at"],
-                      0.0, "passage"))
+                      0.0, "passage", p["method"], p["gps_anchor"], p["gps_gap_s"], p["gps_error_m"]))
 
             conn.execute("""
                 INSERT INTO vehicle_departures

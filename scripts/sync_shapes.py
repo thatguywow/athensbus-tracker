@@ -67,6 +67,15 @@ def store_route(conn, route_code: str, pts: list[tuple[float, float]],
                 "status": "no_geometry"}
 
     shape = geo.RouteShape(pts)
+    stops = [(r["stop_order"], r["stop_code"], r["lat"], r["lng"])
+             for r in conn.execute(
+                 "SELECT stop_order, stop_code, lat, lng FROM stops "
+                 "WHERE route_code=? AND lat IS NOT NULL AND lng IS NOT NULL "
+                 "ORDER BY stop_order", (route_code,))]
+    # Before anything is deleted, because this can fail.
+    snapped = repaired = None
+    if stops:
+        snapped, repaired = geo.checked_snaps(shape, stops, SUSPECT_SNAP_M)
 
     conn.execute("DELETE FROM route_shapes WHERE route_code=?", (route_code,))
     conn.executemany(
@@ -75,16 +84,11 @@ def store_route(conn, route_code: str, pts: list[tuple[float, float]],
         [(route_code, i, shape.lat[i], shape.lng[i], shape.dist[i], synced_at)
          for i in range(shape.n)])
 
-    stops = [(r["stop_order"], r["stop_code"], r["lat"], r["lng"])
-             for r in conn.execute(
-                 "SELECT stop_order, stop_code, lat, lng FROM stops "
-                 "WHERE route_code=? AND lat IS NOT NULL AND lng IS NOT NULL "
-                 "ORDER BY stop_order", (route_code,))]
     if not stops:
         return {"route_code": route_code, "points": shape.n, "stops": 0,
                 "status": "no_stops"}
 
-    snapped = geo.snap_stops(shape, stops)
+    usable = geo.valid_offsets(snapped, SUSPECT_SNAP_M)
     conn.execute("DELETE FROM stop_shape_offsets WHERE route_code=?", (route_code,))
     conn.executemany(
         "INSERT INTO stop_shape_offsets "
@@ -101,7 +105,9 @@ def store_route(conn, route_code: str, pts: list[tuple[float, float]],
         "stops": len(snapped),
         "length_km": round(shape.total / 1000.0, 2),
         "worst_snap_m": round(worst, 1) if worst != float("inf") else None,
-        "status": "ok" if worst <= SUSPECT_SNAP_M else "suspect_snap",
+        "repaired": repaired,
+        "partial": not usable and geo.supported_offsets(snapped, SUSPECT_SNAP_M),
+        "status": "ok" if usable else "suspect_snap",
     }
 
 
@@ -120,7 +126,10 @@ def sync_all(conn, route_codes: list[str], synced_at: str,
         limiter.acquire()
         try:
             res = store_route(conn, rc, fetch_shape(rc), synced_at)
+            conn.commit()      # ποτέ αναμονή για τον ΟΑΣΑ με κλειδωμένη βάση
         except Exception as e:
+            if isinstance(e, oasa.OasaApiError) and e.outcome in ("403", "429"):
+                raise
             log.warning("  %s: %s", rc, e)
             failed += 1
             continue
@@ -133,7 +142,6 @@ def sync_all(conn, route_codes: list[str], synced_at: str,
         else:
             failed += 1
         if i % 100 == 0:
-            conn.commit()
             log.info("  %d/%d (%.0fs)", i, len(route_codes), time.time() - t0)
     conn.commit()
     log.info("Γεωμετρία: %d εντάξει, %d ύποπτο snap, %d απέτυχαν (%.0fs)",

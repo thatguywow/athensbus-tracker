@@ -1,37 +1,26 @@
-"""
-local_poller.py — runs continuously on your LOCAL machine.
+"""Continuous stop polling with optional GPS and durable local staging.
 
-Every 5 minutes:
-  - getBusLocation for all routes → writes directly to local SQLite DB
-  - getStopArrivals for terminus stops → writes to local SQLite DB
-
-No GitHub interaction — just pure local data collection.
-The hourly push job (run_hourly.bat) handles committing to GitHub.
-
-Usage:
-    python scripts/local_poller.py
-
-Leave this running at all times. Stop with Ctrl+C.
-On Windows: add to Task Scheduler as "run at startup" or just
-leave a terminal open with run_poller.bat.
+Run scripts/local_poller.py after the initial master-data sync.
 """
 
 from __future__ import annotations
 
+import os
 import logging
+import sqlite3
+import signal
 from logging.handlers import RotatingFileHandler
 import sys
 import time
 import queue
-import signal
-import sqlite3
 import threading
-from collections import defaultdict, deque
+from collections import Counter, defaultdict
 from datetime import datetime, timezone, timedelta
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).parent))
 import db
+from passage_spool import PassageSpool
 import oasa_client as oasa
 
 logging.basicConfig(
@@ -45,13 +34,8 @@ logging.basicConfig(
 log = logging.getLogger("local_poller")
 
 # ── Two-speed spread poller ─────────────────────────────────────────────────
-# Edge stops (first/last EDGE_DEPTH of each route) are polled round-robin as
-# fast as TARGET_RATE allows, so each is polled every (num_stops / TARGET_RATE)
-# seconds. The feeder self-paces to worker throughput — the queue never backs
-# up. TARGET_RATE is the single knob: raise for denser polling (more accuracy)
-# if you see no 403s, lower it if 403s are heavy.
-import os
-
+# Edge stops are polled round-robin as fast as TARGET_RATE allows. The feeder
+# self-paces to the workers, so the queue never backs up.
 EDGE_DEPTH      = 3      # first/last K stops per route (where accuracy matters)
 ENABLE_MIDDLE   = False  # also poll middle stops (fragkakis-style); off until needed
 # Ρυθμιζόμενο χωρίς επεξεργασία κώδικα: ATHENSBUS_TARGET_RATE.
@@ -65,29 +49,15 @@ ENABLE_MIDDLE   = False  # also poll middle stops (fragkakis-style); off until n
 # CPU δεν ήταν ποτέ ο περιοριστικός παράγοντας· ο ΟΑΣΑ ήταν.
 TARGET_RATE     = float(os.environ.get("ATHENSBUS_TARGET_RATE", "55"))
 
-# ── GPS υποσύστημα (προαιρετικό) ────────────────────────────────────────────
-# ATHENSBUS_GPS_RATE > 0 ενεργοποιεί παράλληλο βρόχο getBusLocation. ΕΚΤΟΣ
-# λειτουργίας από προεπιλογή: τίποτα δεν αλλάζει αν δεν ζητηθεί ρητά.
-#
-# ΠΡΟΣΟΧΗ ΣΤΟ ΣΥΝΟΛΟ: το όριο του ΟΑΣΑ φαίνεται να είναι ανά IP, όχι ανά
-# endpoint, οπότε ο συνολικός ρυθμός είναι TARGET_RATE + ATHENSBUS_GPS_RATE.
-# Από τη μέτρηση (probe_rate_limits.py) η καθαρή ζώνη είναι ~20/s ΣΥΝΟΛΙΚΑ.
-#
-# Πρόταση για μέγιστη ακρίβεια σε πλήρες δίκτυο (~715 διαδρομές):
-#     ATHENSBUS_GPS_RATE=18   → κύκλος GPS ~40s (ο ΟΑΣΑ ανανεώνει ~35s)
-#     ATHENSBUS_TARGET_RATE=5 → οι στάσεις γίνονται δεύτερη γνώμη, όχι κύρια πηγή
-# Σύνολο 23/s αντί για 55/s: λιγότερα από τα μισά αιτήματα, πολλαπλάσια δεδομένα.
+# GPS stays opt-in until it passes the full-day comparison. It has its own
+# limiter, so the total is TARGET_RATE + GPS_RATE.
 GPS_RATE = float(os.environ.get("ATHENSBUS_GPS_RATE", "0"))
-
-STOP_WORKERS    = 24     # getStopArrivals fetch threads. At p50≈0.26s each
-                         # worker sustains ~3.8 req/s, so 55/s needs ≥15; 24
-                         # leaves headroom for slow responses. BURST_CAP stays
-                         # at 5 — OASA tolerates a faster STEADY rate, not bursts.
+STOP_WORKERS = 24
 DISAPPEAR_GUARD_MINS = 10
 PASS_TRUST_MINS      = 5     # a disappearance counts as a passage only if the
                              # vehicle was ≤ this close (btime2) when last seen;
                              # further away = withdrawn/cancelled, not passed
-COMMIT_EVERY_SECS    = 2.0
+SAVE_EVERY_SECS      = 1.0   # one safe disk write per second (45 ms on the VPS)
 LOG_EVERY_SECS       = 60
 JOB_RUN_EVERY_SECS   = 900   # job_runs εγγραφή κάθε 15' (το log μένει ανά λεπτό)
 
@@ -327,35 +297,101 @@ def _feeder(cycle_stops: list[str], work_q: queue.Queue, stop_event: threading.E
 
 class RateLimiter:
     """
-    Token bucket: at most `rate` acquisitions per second across all threads.
-    The bucket is capped at BURST_CAP tokens so a brief stall can't be followed
-    by a burst of `rate` simultaneous requests (OASA is burst-sensitive).
+    At most `rate` requests per second across all threads, and a count of what
+    came back. The bucket holds few tokens, because OASA dislikes bursts.
     """
     BURST_CAP = 5.0
+    REFUSED = ("403", "429")
 
     def __init__(self, rate: float):
         self.rate = float(rate)
-        # max(1.0, …): με cap κάτω από 1 το allowance δεν φτάνει ποτέ το
-        # κατώφλι της acquire() και ο poller παγώνει σιωπηλά. Δεν φάνηκε ως
-        # τώρα γιατί το TARGET_RATE ήταν πάντα ≥25 — αλλά τώρα ρυθμίζεται από
-        # μεταβλητή περιβάλλοντος, οπότε μια τιμή <1 είναι πλέον εφικτή.
-        self.cap = max(1.0, min(self.rate, self.BURST_CAP))
+        self.cap = max(1.0, min(self.rate, self.BURST_CAP))   # below 1 nothing ever starts
         self.allowance = self.cap
         self.last = time.monotonic()
         self.lock = threading.Lock()
+        self.counts = Counter()
 
-    def acquire(self):
-        while True:
+    def acquire(self, stop_event) -> bool:
+        while not stop_event.is_set():
             with self.lock:
                 now = time.monotonic()
-                self.allowance += (now - self.last) * self.rate
+                self.allowance = min(self.cap, self.allowance + (now - self.last) * self.rate)
                 self.last = now
-                if self.allowance > self.cap:
-                    self.allowance = self.cap
                 if self.allowance >= 1.0:
                     self.allowance -= 1.0
-                    return
+                    return True
             time.sleep(0.01)
+        return False
+
+    def record(self, outcome: str):
+        with self.lock:
+            self.counts[outcome] += 1
+
+    def snapshot(self) -> Counter:
+        with self.lock:
+            return self.counts.copy()
+
+
+def describe(counts: Counter) -> str:
+    """'polls=3300 refused=12 (0.36%) failed=4 (timeout=4)'"""
+    total = sum(counts.values())
+    refused = sum(counts[k] for k in RateLimiter.REFUSED)
+    failed = {k: n for k, n in sorted(counts.items())
+              if n and k not in ("ok", "empty", *RateLimiter.REFUSED)}
+    text = f"polls={total} refused={refused} ({100 * refused / max(1, total):.2f}%) " \
+           f"failed={sum(failed.values())}"
+    return text + (" (" + ", ".join(f"{k}={n}" for k, n in failed.items()) + ")" if failed else "")
+
+
+def _prediction_id(value):
+    if isinstance(value, str):
+        return value.strip()
+    if type(value) in (float, int) and 0 < value < 2**53 and int(value) == value:
+        return str(int(value))
+    return ""
+
+
+def _prediction_minutes(value):
+    if isinstance(value, str):
+        value = value.strip()
+        digits = value[1:] if value.startswith(("+", "-")) else value
+        if not (digits.isascii() and digits.isdecimal()):
+            raise ValueError("Invalid stop prediction minutes")
+        value = int(value)
+    if type(value) in (float, int) and -(2**31) <= value < 2**31 and int(value) == value:
+        return int(value)
+    raise ValueError("Invalid stop prediction minutes")
+
+
+def decode_predictions(arrivals):
+    """Validate a whole poll before letting it change the disappearance detector."""
+    if not isinstance(arrivals, list):
+        raise ValueError("Expected a list of predictions")
+    current = {}
+    for a in arrivals:
+        if not isinstance(a, dict):
+            raise ValueError("Invalid stop prediction")
+        veh = _prediction_id(a.get("veh_code")) or _prediction_id(a.get("VEH_NO"))
+        route = _prediction_id(a.get("route_code"))
+        if not veh or not route:
+            raise ValueError("Incomplete stop prediction")
+        veh = _normalize_vehicle_no(veh)
+        value = a.get("btime2")
+        bt = _prediction_minutes(a.get("btime") if value is None else value)
+        if veh in current:
+            if current[veh]["route_code"] != route:
+                # The bus is present but its route is ambiguous. A future
+                # disappearance cannot be attributed to either prediction.
+                current[veh] = {"btime2": -1, "route_code": ""}
+                continue
+            bt = min(current[veh]["btime2"], bt)
+        current[veh] = {"btime2": bt, "route_code": route}
+    # #8: a stop that shows a vehicle about to pass is demonstrably
+    # productive. The writer records it, and the next stop selection
+    # promotes it back out of the scout list.
+    close = sorted({v["route_code"] for v in current.values()
+                    if 0 <= v["btime2"] <= SCOUT_PROMOTE_BTIME and v["route_code"]})
+    return current, close
 
 
 def _stop_worker(work_q, result_q, limiter, stop_event):
@@ -365,197 +401,69 @@ def _stop_worker(work_q, result_q, limiter, stop_event):
         except queue.Empty:
             continue
         try:
-            limiter.acquire()                       # global rate cap
+            if not limiter.acquire(stop_event):
+                break
             poll_iso = oasa.now_utc_iso()
             arrivals = oasa.get_stop_arrivals(stop_code) or []
-            current = {}
-            for a in arrivals:
-                veh = str(a.get("veh_code") or a.get("VEH_NO") or "")
-                if not veh:
-                    continue
-                veh = _normalize_vehicle_no(veh)
-                try:
-                    bt = int(a.get("btime2") or a.get("btime") or 0)
-                except (ValueError, TypeError):
-                    bt = 0
-                current[veh] = {"btime2": bt, "route_code": str(a.get("route_code") or "")}
-            # #8: a stop that shows a vehicle about to pass is demonstrably
-            # productive. The writer records it, and the next stop selection
-            # promotes it back out of the scout list.
-            close = sorted({v["route_code"] for v in current.values()
-                            if v["btime2"] <= SCOUT_PROMOTE_BTIME and v["route_code"]})
+            current, close = decode_predictions(arrivals)
             result_q.put(("arrival", stop_code, current, poll_iso, close))
+            limiter.record("ok" if current else "empty")
+        except oasa.OasaApiError as e:
+            limiter.record(e.outcome)
+        except (ValueError, TypeError, AttributeError):
+            limiter.record("parse_error")
         except Exception:
-            pass
+            limiter.record("unexpected")
+            log.exception("Failed stop poll for %s", stop_code)
         finally:
             work_q.task_done()
 
 
 
-class Outbox:
-    """Rows on their way to the database. A locked database delays them, nothing drops them."""
-
-    def __init__(self, conn, stats, max_rows=500_000):
-        self.conn, self.stats = conn, stats
-        self.rows: deque = deque()
-        self.max_rows = max_rows
-        conn.execute("PRAGMA busy_timeout=250")
-
-    def add(self, sql, params, counted=False):
-        if len(self.rows) >= self.max_rows:
-            self.stats["dropped"] = self.stats.get("dropped", 0) + 1
-            return
-        self.rows.append((sql, params, counted))
-
-    def flush(self) -> bool:
-        """Write everything in one short transaction, or keep everything."""
-        self.stats["waiting"] = len(self.rows)
-        if not self.rows:
-            return True
-        saved = bad = 0
-        try:
-            self.conn.execute("BEGIN IMMEDIATE")
-            for sql, params, counted in self.rows:
-                try:
-                    c = self.conn.execute(sql, params)
-                    saved += counted and c.rowcount > 0
-                except sqlite3.IntegrityError as e:
-                    bad += 1            # this row can never be saved
-                    log.error("row refused: %s", e)
-            self.conn.commit()
-        except sqlite3.Error as e:
-            self.conn.rollback()
-            if "locked" not in str(e) and "busy" not in str(e):
-                log.error("database not writable, %d rows kept: %s", len(self.rows), e)
-            return False
-        self.rows.clear()
-        self.stats["passages"] += saved
-        self.stats["dropped"] = self.stats.get("dropped", 0) + bad
-        self.stats["waiting"] = 0
-        return True
-
-
 def _writer_thread(result_q, stop_meta, stats, stop_event):
     conn = db.get_connection()
-    outbox = Outbox(conn, stats)
-    # per stop: last poll state + disappearances awaiting confirmation.
-    # A vehicle must be missing from TWO consecutive polls before we record the
-    # passage — a single miss is often an API glitch (vehicle reappears). The
-    # pass TIME is unchanged (last-seen poll + btime2, capped at first miss), so
-    # accuracy is unaffected; only the confirmation is delayed by one cycle.
-    prev: dict[str, dict] = {}
-    last_commit = time.time()
-
-    def handle_arrival(stop_code, current, poll_iso):
-        now_dt = datetime.fromisoformat(poll_iso)
-        p = prev.get(stop_code)
-        pending = p["pending"] if p else {}
-        new_pending: dict[str, dict] = {}
-
-        if p:
-            # 1) confirm or cancel pending disappearances
-            for veh, info in pending.items():
-                if veh in current:
-                    continue            # reappeared → glitch, drop
-                if info["btime2"] > PASS_TRUST_MINS:
-                    continue            # was far away when last seen → withdrawn,
-                                        # not passed (e.g. pulled from service);
-                                        # a truly approaching vehicle is re-seen
-                                        # every cycle with shrinking btime2
-                seen_dt = datetime.fromisoformat(info["seen_at"])
-                if (now_dt - seen_dt).total_seconds() / 60 > DISAPPEAR_GUARD_MINS:
-                    continue            # too stale to trust
-                pass_dt = seen_dt + timedelta(minutes=info["btime2"])
-                miss_dt = datetime.fromisoformat(info["miss_at"])
-                if pass_dt > miss_dt:
-                    # The vehicle passed somewhere in (last seen, first miss].
-                    # OASA's prediction overshoots that window, so instead of
-                    # pinning to the window END (systematic lateness up to a
-                    # full cycle), estimate the MIDPOINT: zero average bias,
-                    # half the worst-case error. Nothing else changes — same
-                    # passage, same ordering, just a better timestamp.
-                    pass_dt = seen_dt + (miss_dt - seen_dt) / 2
-                pass_iso = pass_dt.isoformat()
-                sd = _athens_date(pass_dt)
-                for (rc, stype, order) in stop_meta.get(stop_code, []):
-                    if info["route_code"] != rc:
-                        continue        # strict route match
-                    outbox.add("""
-                        INSERT OR IGNORE INTO stop_passages
-                            (route_code, stop_code, stop_type, stop_order,
-                             vehicle_no, passed_at, service_date, recorded_at)
-                        VALUES (?,?,?,?,?,?,?,?)
-                    """, (rc, stop_code, stype, order, veh,
-                          pass_iso, sd, poll_iso), counted=True)
-
-            # 2) fresh misses → pending (confirm on next poll)
-            gap = (now_dt - datetime.fromisoformat(p["polled_at"])).total_seconds() / 60
-            if gap <= DISAPPEAR_GUARD_MINS:
-                for veh, info in p["vehicles"].items():
-                    if veh in current or veh in pending:
-                        continue
-                    new_pending[veh] = {
-                        "btime2":     info["btime2"],
-                        "route_code": info["route_code"],
-                        "seen_at":    p["polled_at"],
-                        "miss_at":    poll_iso,
-                    }
-
-        prev[stop_code] = {"polled_at": poll_iso, "vehicles": current,
-                           "pending": new_pending}
-
-    while not (stop_event.is_set() and result_q.empty()):
-        try:
-            item = result_q.get(timeout=1.0)
-        except queue.Empty:
-            item = None
-        if item is not None:
-            try:
-                if item[0] == "arrival":
-                    _, stop_code, current, poll_iso = item[:4]
-                    close = item[4] if len(item) > 4 else ()
-                    handle_arrival(stop_code, current, poll_iso)
-                    for rc in close:      # #8 scout promotion evidence
-                        outbox.add(
-                            "INSERT INTO stop_promotions (route_code, stop_code, seen_at) "
-                            "VALUES (?,?,?) ON CONFLICT(route_code, stop_code) "
-                            "DO UPDATE SET seen_at=excluded.seen_at",
-                            (rc, stop_code, poll_iso))
-            except Exception as e:
-                log.error("writer error: %s", e)
-            finally:
-                result_q.task_done()
-        # periodic commit — runs on idle too, so writes never sit unflushed
-        if time.time() - last_commit > COMMIT_EVERY_SECS:
-            outbox.flush()
-            last_commit = time.time()
-
-    for _ in range(100):                # stopping: wait up to about 30 s for the lock
-        if outbox.flush():
-            break
-        time.sleep(0.05)
-    else:
-        log.error("%d rows not saved at shutdown", len(outbox.rows))
-    conn.close()
+    conn.execute("PRAGMA busy_timeout=250")
+    spool = PassageSpool(str(db.DB_PATH) + ".collector.db", stop_meta,
+                         DISAPPEAR_GUARD_MINS, PASS_TRUST_MINS, stats)
+    next_try = 0.0
+    retry = 0.05
+    try:
+        while True:
+            batch = []
+            deadline = time.monotonic() + SAVE_EVERY_SECS
+            while len(batch) < 256:
+                try:
+                    wait = 0 if stop_event.is_set() else max(0, deadline - time.monotonic())
+                    batch.append(result_q.get(timeout=wait))
+                except queue.Empty:
+                    break
+            if batch:
+                spool.stage(batch)
+                for _ in batch:
+                    result_q.task_done()
+            finishing = stop_event.is_set() and result_q.empty()
+            if time.monotonic() >= next_try or finishing:
+                try:
+                    delivered = spool.drain(conn)
+                except sqlite3.Error:
+                    log.exception("Passage delivery failed, retaining durable batch")
+                    delivered = False
+                if delivered:
+                    retry = 0.05
+                    next_try = 0.0
+                else:
+                    next_try = time.monotonic() + retry
+                    retry = min(2.0, retry * 2)
+                if finishing and (not delivered or not stats["outbox"]):
+                    if stats["outbox"]:
+                        log.warning("%d pending batches saved for restart", stats["outbox"])
+                    break
+    finally:
+        spool.close()
+        conn.close()
 
 
-from vehicle_classification import TROLLEY_RANGES
-
-
-def _normalize_vehicle_no(veh: str) -> str:
-    """
-    OASA sends Κόκκινος Μύλος trolleys in TWO forms: the 4-digit fleet number
-    (9012) and the legacy 8-prefixed 5-digit form (89012). Normalize to the
-    4-digit fleet number so counting/classification stays consistent. Safe:
-    no bus depot uses 5-digit numbers starting with 8, so a 5-digit 8XXXX
-    whose remainder is a valid trolley number can only be a trolley.
-    """
-    if len(veh) == 5 and veh[0] == "8" and veh[1:].isdigit():
-        rest = int(veh[1:])
-        for lo, hi, _name in TROLLEY_RANGES:
-            if lo <= rest <= hi:
-                return veh[1:]
-    return veh
+from vehicle_classification import TROLLEY_RANGES, normalize_vehicle_no as _normalize_vehicle_no
 
 
 def _athens_date(dt_utc: datetime) -> str:
@@ -595,65 +503,73 @@ def main():
     # Small bounded queue → feeder self-paces to worker throughput (no backup)
     work_q = queue.Queue(maxsize=STOP_WORKERS * 4)
     result_q = queue.Queue(maxsize=50000)
-    limiter = RateLimiter(TARGET_RATE)               # full budget goes to stops now
-    stats = {"passages": 0, "pings": 0, "skipped": 0}
+    limiter = RateLimiter(TARGET_RATE)
+    stats = {}
     stop_event = threading.Event()
 
-    for _ in range(STOP_WORKERS):
-        threading.Thread(target=_stop_worker, args=(work_q, result_q, limiter, stop_event),
-                         daemon=True).start()
+    writer_done = threading.Event()
+    workers = [threading.Thread(target=_stop_worker,
+                                args=(work_q, result_q, limiter, stop_event), daemon=True)
+               for _ in range(STOP_WORKERS)]
+    for worker in workers:
+        worker.start()
     threading.Thread(target=_feeder,
                      args=(cycle_stops, work_q, stop_event, scout_codes),
                      daemon=True).start()
     writer = threading.Thread(target=_writer_thread,
-                              args=(result_q, stop_meta, stats, stop_event), daemon=True)
+                              args=(result_q, stop_meta, stats, writer_done), daemon=True)
     writer.start()
 
-    # GPS: ξεχωριστό νήμα με ΔΙΚΟ του limiter, ώστε ο διαμοιρασμός του budget να
-    # είναι εγγυημένος. Με κοινό limiter, όποιο υποσύστημα ζητούσε πρώτο θα
-    # έτρωγε όσο ήθελε και το άλλο θα λιμοκτονούσε.
     gps_thread = None
     if GPS_RATE > 0:
         import gps_tracker
         log.info("GPS ενεργό: %.0f req/s (σύνολο με στάσεις: %.0f req/s)",
                  GPS_RATE, GPS_RATE + TARGET_RATE)
-        if GPS_RATE + TARGET_RATE > 25:
-            log.warning("Συνολικός ρυθμός %.0f/s — πάνω από την καθαρή ζώνη "
-                        "(~20/s). Περίμενε 403 και χαμένες διελεύσεις.",
-                        GPS_RATE + TARGET_RATE)
         gps_thread = threading.Thread(
             target=gps_tracker.run,
-            kwargs={"rate": GPS_RATE, "stop_event": stop_event},
+            kwargs={"rate": GPS_RATE, "stop_event": stop_event, "result_q": result_q},
             daemon=True)
         gps_thread.start()
 
     last_log = time.time()
-
-    def stop(*_):                       # systemd stops with SIGTERM: save the rest first
-        raise KeyboardInterrupt
-    signal.signal(signal.SIGTERM, stop)
+    signal.signal(signal.SIGTERM, lambda *_: stop_event.set())
 
     try:
         last_job_run = 0.0
-        while True:
+        logged = reported = Counter()
+        while not stop_event.is_set():
+            if not writer.is_alive():
+                raise RuntimeError("Collector writer stopped unexpectedly")
+            if gps_thread and not gps_thread.is_alive():
+                raise RuntimeError("GPS collector stopped unexpectedly")
             if time.time() - last_log >= LOG_EVERY_SECS:
-                log.info("two-speed: passages=%d  queue(stop=%d result=%d)  waiting=%d dropped=%d",
+                counts = limiter.snapshot()
+                log.info("two-speed: passages=%d  queue(stop=%d result=%d)  "
+                         "waiting=%d oldest=%.0fs save_errors=%d | %s",
                          stats["passages"], work_q.qsize(), result_q.qsize(),
-                         stats.get("waiting", 0), stats.get("dropped", 0))
+                         stats["outbox"], stats["oldest_s"], stats["write_errors"],
+                         describe(counts - logged))
+                logged = counts
                 # job_runs: αραιά (κάθε 15′) — 1 εγγραφή/λεπτό πνίγει το Pipeline
                 if time.time() - last_job_run >= JOB_RUN_EVERY_SECS:
                     try:
                         with db.job_run("local_poll") as run:
-                            run.detail = (f"passages={stats['passages']} qlag={work_q.qsize()}")
+                            run.detail = f"passages={stats['passages']} {describe(counts - reported)}"
+                        reported = counts
                     except Exception:
-                        pass
+                        log.exception("Poll heartbeat failed")
                     last_job_run = time.time()
                 last_log = time.time()
             time.sleep(0.1)
     except KeyboardInterrupt:
         log.info("Stopping (Ctrl-C). Flushing…")
+    finally:
         stop_event.set()
-        writer.join(timeout=60)
+        for worker in workers + ([gps_thread] if gps_thread else []):
+            while worker.is_alive() and writer.is_alive():
+                worker.join(timeout=0.25)
+        writer_done.set()
+        writer.join()
 
 
 if __name__ == "__main__":

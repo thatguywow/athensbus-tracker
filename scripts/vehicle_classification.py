@@ -99,6 +99,21 @@ BASE_RANGES = [
 ]
 
 
+def normalize_vehicle_no(veh: str) -> str:
+    """
+    Normalize legacy 5-digit 8XXXX trolley fleet numbers to 4-digit form
+    (e.g. '89012' -> '9012'). Safe because no bus depot uses 5-digit numbers
+    starting with '8'.
+    """
+    v = str(veh or "").strip()
+    if len(v) == 5 and v[0] == "8" and v[1:].isdigit():
+        rest = int(v[1:])
+        for lo, hi, _name in TROLLEY_RANGES:
+            if lo <= rest <= hi:
+                return v[1:]
+    return v
+
+
 def _in_ranges(n: int, ranges) -> str | None:
     for lo, hi, name in ranges:
         if lo <= n <= hi:

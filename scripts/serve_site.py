@@ -114,7 +114,7 @@ def run_cycle():
             log.warning("Master sync απέτυχε (μη μοιραίο): %s", e)
 
     # 1) schedule sync — το πολύ μία φορά την ώρα (silent mirror + δίχτυα)
-    hour_key = datetime.now().strftime("%Y-%m-%dT%H")
+    hour_key = db.athens_now().strftime("%Y-%m-%dT%H")
     if _last_daily_sync_hour != hour_key:
         log.info("Sync προγράμματος...")
         try:

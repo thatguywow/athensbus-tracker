@@ -30,6 +30,7 @@ chain_consistency.py — «καμία εκτίμηση δεν αντιφάσκε
 from __future__ import annotations
 
 import logging
+from travel_history import prior_median
 from bisect import bisect_left, bisect_right
 
 log = logging.getLogger(__name__)
@@ -51,6 +52,8 @@ def _drop_contained_fragments(conn, service_date: str) -> set[str]:
     """
     rows = [dict(r) for r in conn.execute("""
         SELECT t.id, t.route_code, t.vehicle_no, t.terminus_arrived_at,
+               EXISTS (SELECT 1 FROM trip_stop_times x
+                       WHERE x.trip_id=t.id AND x.source_method='gps') has_gps,
                (SELECT COUNT(*) FROM trip_stop_times x
                  WHERE x.trip_id = t.id AND x.method='passage') n_pts,
                (SELECT MIN(x.passed_at) FROM trip_stop_times x
@@ -68,7 +71,7 @@ def _drop_contained_fragments(conn, service_date: str) -> set[str]:
     for trips in by_vehicle.values():
         for t in trips:
             # Only thin fragments qualify: a real lap leaves more evidence.
-            if t["n_pts"] > 2 or not t["first_obs"]:
+            if t["has_gps"] or t["n_pts"] > 2 or not t["first_obs"]:
                 continue
             for other in trips:
                 if other["id"] == t["id"] or not other["first_obs"]:
@@ -85,7 +88,7 @@ def _drop_contained_fragments(conn, service_date: str) -> set[str]:
     affected: set[str] = set()
     for t in doomed:
         conn.execute("DELETE FROM slot_assignments WHERE trip_id=?", (t["id"],))
-        conn.execute("UPDATE vehicle_departures SET trip_id=NULL WHERE trip_id=?", (t["id"],))
+        conn.execute("DELETE FROM vehicle_departures WHERE trip_id=?", (t["id"],))
         conn.execute("DELETE FROM trip_stop_times WHERE trip_id=?", (t["id"],))
         conn.execute("DELETE FROM trips WHERE id=?", (t["id"],))
         affected.add(t["route_code"])
@@ -99,6 +102,30 @@ def _drop_contained_fragments(conn, service_date: str) -> set[str]:
 # Πάνω από αυτό, η επικάλυψη δεν είναι αλλαγή κατεύθυνσης στο τερματικό αλλά
 # πραγματική ανωμαλία — και πρέπει να ΜΕΙΝΕΙ σημαδεμένη, όχι να συμμαζευτεί.
 HANDOVER_MAX_OVERLAP_MINS = 15.0
+
+
+def _bound_open_starts(conn, service_date):
+    """Bound an incomplete trip by an earlier arrival, never past its first sighting.
+
+    The completed-trip handover pass deliberately skips incomplete trips.
+    Only adjust extrapolation in the gap before the first observed passage.
+    """
+    rows = conn.execute("""
+        SELECT b.id, b.route_code, b.started_at, MAX(a.terminus_arrived_at) AS bound
+        FROM trips b JOIN trips a ON a.vehicle_no=b.vehicle_no
+          AND a.service_date=b.service_date AND a.started_at<b.started_at
+          AND a.terminus_arrived_at>b.started_at
+        WHERE b.service_date=? AND b.terminus_arrived_at IS NULL
+        GROUP BY b.id
+        HAVING bound <= (SELECT MIN(passed_at) FROM trip_stop_times x
+                          WHERE x.trip_id=b.id AND x.method='passage')
+           AND (julianday(bound)-julianday(b.started_at))*1440 <= ?
+    """, (service_date, HANDOVER_MAX_OVERLAP_MINS)).fetchall()
+    for r in rows:
+        conn.execute("UPDATE trips SET started_at=? WHERE id=?", (r["bound"],r["id"]))
+        conn.execute("UPDATE vehicle_departures SET departed_at=? WHERE trip_id=?",
+                     (r["bound"],r["id"]))
+    return {r["route_code"] for r in rows}
 
 
 def _resolve_handover_overlaps(conn, service_date: str) -> tuple[int, set]:
@@ -126,7 +153,9 @@ def _resolve_handover_overlaps(conn, service_date: str) -> tuple[int, set]:
     from datetime import datetime
 
     rows = conn.execute("""
-        SELECT id, route_code, vehicle_no, started_at, terminus_arrived_at
+        SELECT id, route_code, vehicle_no, started_at, terminus_arrived_at,
+               (SELECT MIN(x.passed_at) FROM trip_stop_times x
+                WHERE x.trip_id=trips.id AND x.source_method='gps') first_gps
         FROM trips WHERE service_date=? AND terminus_arrived_at IS NOT NULL
         ORDER BY vehicle_no, started_at""", (service_date,)).fetchall()
 
@@ -138,7 +167,10 @@ def _resolve_handover_overlaps(conn, service_date: str) -> tuple[int, set]:
     for trips in by_veh.values():
         for a, b in zip(trips, trips[1:]):
             arr, dep = a["terminus_arrived_at"], b["started_at"]
-            if not arr or not dep or arr <= dep:
+            # Leave contradictory GPS evidence visible for audit. The same
+            # applies if the overlap would erase the next trip altogether.
+            if (not arr or not dep or arr <= dep or arr >= b["terminus_arrived_at"]
+                    or (b["first_gps"] and arr > b["first_gps"])):
                 continue
             try:
                 ta, tb = datetime.fromisoformat(arr), datetime.fromisoformat(dep)
@@ -201,25 +233,32 @@ def _reassert_duration_sanity(conn, service_date: str) -> tuple[int, set]:
     ΔΕΝ αγγίζονται δρομολόγια με ΜΕΤΡΗΜΕΝΗ αναχώρηση: εκεί και οι δύο άκρες
     είναι παρατηρημένες και μια σύντομη διάρκεια είναι πραγματικό γεγονός.
     """
+    durations = {r["route_code"]: prior_median(r["duration_samples"], service_date,
+                                               r["median_trip_duration_mins"])
+                 for r in conn.execute("SELECT route_code, duration_samples, "
+                                       "median_trip_duration_mins FROM route_rotation")}
     rows = conn.execute("""
         SELECT t.id, t.route_code,
                (julianday(t.terminus_arrived_at) - julianday(t.started_at)) * 1440 dur,
-               rr.median_trip_duration_mins med,
+               EXISTS (SELECT 1 FROM trip_stop_times x
+                       WHERE x.trip_id=t.id AND x.source_method='gps'
+                         AND x.passed_at=t.terminus_arrived_at
+                         AND x.stop_order=(SELECT MAX(stop_order) FROM stops s
+                                           WHERE s.route_code=t.route_code)) gps_arrival,
                EXISTS (SELECT 1 FROM trip_stop_times x
                         WHERE x.trip_id = t.id AND x.method='passage'
                           AND x.stop_order = (SELECT MIN(stop_order) FROM stops s
                                               WHERE s.route_code = t.route_code)) dep_measured
         FROM trips t
-        JOIN route_rotation rr ON rr.route_code = t.route_code
         WHERE t.service_date = ? AND t.terminus_arrived_at IS NOT NULL
-          AND rr.median_trip_duration_mins IS NOT NULL
-          AND rr.median_trip_duration_mins > 0""", (service_date,)).fetchall()
+        """, (service_date,)).fetchall()
 
     fixed, affected = 0, set()
     for r in rows:
-        if r["dep_measured"] or r["dur"] is None:
+        if r["dep_measured"] or r["gps_arrival"] or r["dur"] is None:
             continue
-        if r["dur"] >= MIN_DURATION_FRACTION * r["med"]:
+        typical = durations.get(r["route_code"])
+        if not typical or r["dur"] >= MIN_DURATION_FRACTION * typical:
             continue
         conn.execute("UPDATE trips SET terminus_arrived_at=NULL WHERE id=?", (r["id"],))
         fixed += 1
@@ -304,6 +343,9 @@ def tighten_chain(conn, service_date: str, computed_at: str) -> dict:
             conn.execute(
                 "UPDATE trips SET started_at=?, terminus_arrived_at=? WHERE id=?",
                 (new_dep, new_arr, t["id"]))
+            if new_dep != dep:
+                conn.execute("UPDATE vehicle_departures SET departed_at=? WHERE trip_id=?",
+                             (new_dep, t["id"]))
             affected.add(t["route_code"])
             n_dep += 1 if new_dep != dep else 0
             n_arr += 1 if new_arr != arr else 0
@@ -324,6 +366,7 @@ def tighten_chain(conn, service_date: str, computed_at: str) -> dict:
 
     n_sane, sane_routes = _reassert_duration_sanity(conn, service_date)
     affected |= sane_routes
+    affected |= _bound_open_starts(conn, service_date)
 
     return {"routes": affected | dropped_routes | handover_routes,
             "departures": n_dep, "arrivals": n_arr,

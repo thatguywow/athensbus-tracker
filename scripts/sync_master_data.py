@@ -83,18 +83,14 @@ def upsert_routes(conn, line_code: str, routes: list[dict], synced_at: str) -> l
 
 
 def upsert_stops(conn, route_code: str, stops: list[dict], synced_at: str) -> int:
-    # Replace wholesale for this route: stop order/membership can change between syncs
-    conn.execute("DELETE FROM stops WHERE route_code = ?", (route_code,))
-    n = 0
+    # Read every row first. A 404 arrives as an empty list, and a damaged row
+    # must not leave the route without its stops.
+    rows = []
     for s in stops:
         order = s.get("RouteStopOrder")
         if order is None:
             continue
-        conn.execute(
-            """
-            INSERT INTO stops (route_code, stop_order, stop_code, stop_id, descr, descr_eng, lat, lng, last_synced)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-            """,
+        rows.append(
             (
                 route_code,
                 int(order),
@@ -107,8 +103,19 @@ def upsert_stops(conn, route_code: str, stops: list[dict], synced_at: str) -> in
                 synced_at,
             ),
         )
-        n += 1
-    return n
+    if not rows:
+        log.warning("Route %s came without stops, keeping the stored ones", route_code)
+        return 0
+    if len({row[1] for row in rows}) != len(rows):
+        raise ValueError("two stops at one position")
+    # Replace wholesale for this route: stop order/membership can change between syncs
+    conn.execute("DELETE FROM stops WHERE route_code = ?", (route_code,))
+    conn.executemany(
+        """
+        INSERT INTO stops (route_code, stop_order, stop_code, stop_id, descr, descr_eng, lat, lng, last_synced)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+        """, rows)
+    return len(rows)
 
 
 TERMINAL_EDGE_DEPTH = 2      # πόσες ακραίες στάσεις/διαδρομή ελέγχουμε για τερματικό
@@ -162,7 +169,7 @@ def sync_terminals(conn, synced_at: str) -> int:
         time.sleep(TERMINAL_PACE_SECS)
         try:
             rows = oasa._request("getStopNameAndXY", {"p1": sc},
-                                 attempts=3, retry_forbidden=True) or []
+                                 attempts=3) or []
         except Exception:
             rows = []          # δεν αποθηκεύεται ⇒ ξαναδοκιμάζεται στο επόμενο sync
         if not (isinstance(rows, list) and rows and isinstance(rows[0], dict)):
@@ -178,8 +185,8 @@ def sync_terminals(conn, synced_at: str) -> int:
                 terminal_id=excluded.terminal_id, last_synced=excluded.last_synced
         """, (sc, str(tid) if tid not in (None, "", "0") else "", synced_at))
         n += 1
+        conn.commit()          # ποτέ αναμονή για τον ΟΑΣΑ με κλειδωμένη βάση
         if i % 200 == 0:
-            conn.commit()
             log.info("  terminals: %d/%d", i, len(todo))
     conn.commit()
     got = conn.execute("SELECT COUNT(*) FROM stop_terminals "

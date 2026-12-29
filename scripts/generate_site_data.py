@@ -54,7 +54,8 @@ def day_dir(d: str) -> str:
 
 def purge_old_site_data():
     """Remove dated folders older than SITE_DAYS."""
-    cutoff = (date.today() - timedelta(days=SITE_DAYS)).isoformat()
+    today = date.fromisoformat(db.athens_service_date())
+    cutoff = (today - timedelta(days=SITE_DAYS)).isoformat()
     if not os.path.isdir(OUT_DIR):
         return
     for entry in os.listdir(OUT_DIR):
@@ -401,8 +402,13 @@ def generate_for_date(conn, service_date: str):
         "unclassified_count": len(unknown),
     })
 
+    print(f"  Generated data for {service_date}: "
+          f"{len(routes_latest)} routes, {len(va_rows)} vehicle records, "
+          f"{len(dist_rows)} schedule entries")
 
-    # ── pipeline health (shared, not date-specific) ───────────────────────────
+
+def write_health(conn, service_date: str):
+    """Recent runs, and the audit of the newest day only."""
     jobs = conn.execute("""
         SELECT job_name, started_at, finished_at, status, detail
         FROM job_runs ORDER BY started_at DESC LIMIT 50
@@ -431,17 +437,14 @@ def generate_for_date(conn, service_date: str):
         "audit_examples": examples,
     })
 
-    print(f"  Generated data for {service_date}: "
-          f"{len(routes_latest)} routes, {len(va_rows)} vehicle records, "
-          f"{len(dist_rows)} schedule entries")
-
 
 def main():
     conn = db.get_connection()
 
-    # Generate for today and the last SITE_DAYS days
+    # Generate for today (service day, 04:00 to 04:00 Athens) and the last SITE_DAYS days
+    today = date.fromisoformat(db.athens_service_date())
     dates_to_generate = [
-        (date.today() - timedelta(days=i)).isoformat()
+        (today - timedelta(days=i)).isoformat()
         for i in range(SITE_DAYS)
     ]
 
@@ -462,6 +465,8 @@ def main():
             continue
         generate_for_date(conn, d)
         regenerated += 1
+    if available:
+        write_health(conn, available[0])
     print(f"  {regenerated} ημέρες ξαναγράφτηκαν, {reused} επαναχρησιμοποιήθηκαν")
 
     write_json(os.path.join(OUT_DIR, "available_dates.json"), {

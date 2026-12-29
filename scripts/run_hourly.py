@@ -24,7 +24,7 @@ from logging.handlers import RotatingFileHandler
 import os
 import subprocess
 import sys
-from datetime import date, datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).parent))
@@ -59,12 +59,17 @@ REPO_ROOT = str(Path(__file__).parent.parent)
 def _master_sync_due(conn) -> bool:
     """True αν ο τελευταίος επιτυχής master sync είναι >7 ημέρες πίσω (ή δεν
     έχει γίνει ποτέ) — γραμμές/διαδρομές/στάσεις ανανεώνονται εβδομαδιαία."""
+    # One route that always fails keeps every run `partial`. That must not
+    # repeat all 2,000 requests every hour.
+    recent = (datetime.now(timezone.utc) - timedelta(hours=6)).isoformat()
+    if conn.execute("SELECT 1 FROM job_runs WHERE job_name='sync_master_data' "
+                    "AND status='partial' AND started_at>?", (recent,)).fetchone():
+        return False
     row = conn.execute(
         "SELECT MAX(started_at) m FROM job_runs "
         "WHERE job_name='sync_master_data' AND status='success'").fetchone()
     if not row or not row["m"]:
         return True
-    from datetime import datetime, timezone, timedelta
     try:
         last = datetime.fromisoformat(row["m"])
     except ValueError:
@@ -72,7 +77,7 @@ def _master_sync_due(conn) -> bool:
     return datetime.now(timezone.utc) - last > timedelta(days=7)
 
 def schedule_already_synced_today(conn) -> bool:
-    today = date.today().isoformat()
+    today = db.athens_service_date()
     row = conn.execute(
         "SELECT COUNT(*) c FROM scheduled_trips WHERE schedule_date=?", (today,)
     ).fetchone()
