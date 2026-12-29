@@ -52,7 +52,8 @@ def benchmark():
         DROP INDEX idx_vd_trip;
         DROP INDEX idx_vd_route_date;
         WITH RECURSIVE seq(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM seq WHERE i<100000)
-        INSERT INTO trips SELECT i, CASE WHEN i<=40 THEN 'A' ELSE 'B' END,
+        INSERT INTO trips(id,route_code,vehicle_no,service_date,started_at,ended_at,
+                          terminus_arrived_at,stop_count,computed_at) SELECT i, CASE WHEN i<=40 THEN 'A' ELSE 'B' END,
             'v', 'day', 'start', 'end', NULL, 5, 'now' FROM seq;
         INSERT INTO vehicle_departures SELECT id,vehicle_no,route_code,service_date,started_at,id,computed_at FROM trips;
     """)

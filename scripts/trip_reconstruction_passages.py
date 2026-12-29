@@ -627,30 +627,103 @@ def reconstruct_route_day_from_passages(conn, route_code: str, service_date: str
                                         computed_at: str,
                                         source: str | None = None,
                                         terminal_prior=None) -> dict:
-    """Reconstruct trips for one route/day from stop_passages. Idempotent."""
-    source = source or _passage_source()
-    # ── cleanup (same contract as GPS version) ──
-    old_ids = [r["id"] for r in conn.execute(
-        "SELECT id FROM trips WHERE route_code=? AND service_date=?",
-        (route_code, service_date)
-    ).fetchall()]
-    if old_ids:
-        ph = ",".join("?" * len(old_ids))
-        conn.execute(f"DELETE FROM trip_stop_times WHERE trip_id IN ({ph})", old_ids)
-        conn.execute("DELETE FROM slot_assignments WHERE route_code=? AND service_date=?",
-                     (route_code, service_date))
-        conn.execute("DELETE FROM vehicle_departures WHERE route_code=? AND service_date=?",
-                     (route_code, service_date))
-        conn.execute("DELETE FROM trips WHERE route_code=? AND service_date=?",
-                     (route_code, service_date))
+    """Build and store the trips of one route and day. Idempotent."""
+    from db import Writes
+    trips = build_route_day(conn, route_code, service_date, source, terminal_prior)
+    writes = Writes()
+    store_route_day(conn, writes, route_code, service_date, trips, computed_at)
+    writes.apply(conn)
+    # Without the chain rules that follow in the report, a trip has the times
+    # of its own passages.
+    conn.execute("""UPDATE trips SET started_at=built_started_at, terminus_arrived_at=built_arrived_at
+                    WHERE route_code=? AND service_date=? AND built_started_at IS NOT NULL
+                      AND (started_at<>built_started_at OR terminus_arrived_at IS NOT built_arrived_at)""",
+                 (route_code, service_date))
+    conn.execute("""UPDATE vehicle_departures SET departed_at=
+                        (SELECT started_at FROM trips t WHERE t.id=trip_id)
+                    WHERE route_code=? AND service_date=? AND trip_id IS NOT NULL
+                      AND departed_at<>(SELECT started_at FROM trips t WHERE t.id=trip_id)""",
+                 (route_code, service_date))
+    return {"route_code": route_code, "trips": len(trips), "departures": len(trips),
+            "distinct_vehicles": len({t["vehicle_no"] for t in trips})}
 
+
+POINT = ("stop_code", "stop_order", "passed_at", "method", "gps_anchor", "gps_gap_s", "gps_error_m")
+
+
+def store_route_day(conn, writes, route_code: str, service_date: str,
+                    trips: list[dict], computed_at: str) -> int:
+    """
+    Compare with the stored trips and collect only the differences in `writes`.
+
+    A trip that was built the same way again keeps its row, its number, its
+    stop times and its slot. Every update used to delete and write back the
+    whole day of a route, about 150 MB for some 1,100 new passages.
+    Returns the number of trips that were added or removed.
+    """
+    points: dict[int, list] = defaultdict(list)
+    for r in conn.execute("""
+            SELECT x.trip_id, x.stop_code, x.stop_order, x.passed_at, x.source_method,
+                   x.gps_anchor, x.gps_gap_s, x.gps_error_m
+            FROM trips t CROSS JOIN trip_stop_times x ON x.trip_id=t.id
+            WHERE t.route_code=? AND t.service_date=? ORDER BY x.id""",
+            (route_code, service_date)):
+        points[r[0]].append(tuple(r)[1:])
+    stored = defaultdict(list)
+    for r in conn.execute("""
+            SELECT id, vehicle_no, built_started_at, ended_at, built_arrived_at
+            FROM trips WHERE route_code=? AND service_date=?""", (route_code, service_date)):
+        stored[(*tuple(r)[1:], tuple(points[r[0]]))].append(r[0])
+
+    new = []
+    for t in trips:
+        key = (t["vehicle_no"], t["started_at"], t["ended_at"], t["terminus_arrived_at"],
+               tuple(tuple(p[k] for k in POINT) for p in t["points"]))
+        if stored.get(key):
+            stored[key].pop()
+        else:
+            new.append((t, key[-1]))
+    gone = [i for ids in stored.values() for i in ids]
+    for i in gone:
+        for table in ("trip_stop_times", "slot_assignments", "vehicle_departures"):
+            writes.execute(f"DELETE FROM {table} WHERE trip_id=?", (i,))
+        writes.execute("DELETE FROM trips WHERE id=?", (i,))
+    for t, pts in new:
+        writes.execute("""
+            INSERT INTO trips
+                (route_code, vehicle_no, service_date, started_at, ended_at,
+                 terminus_arrived_at, stop_count, computed_at, built_started_at, built_arrived_at)
+            VALUES (?,?,?,?,?,?,?,?,?,?)
+        """, (route_code, t["vehicle_no"], service_date, t["started_at"], t["ended_at"],
+              t["terminus_arrived_at"], len(pts), computed_at,
+              t["started_at"], t["terminus_arrived_at"]))
+        # Right after the trip in the same transaction, so MAX(id) is the trip.
+        writes.execute("""
+            INSERT INTO vehicle_departures
+                (vehicle_no, route_code, service_date, departed_at, trip_id, computed_at)
+            VALUES (?,?,?,?,(SELECT MAX(id) FROM trips),?)
+        """, (t["vehicle_no"], route_code, service_date, t["started_at"], computed_at))
+        for p in pts:
+            writes.execute("""
+                INSERT INTO trip_stop_times
+                    (trip_id, stop_code, stop_order, passed_at, distance_m, method, source_method,
+                     gps_anchor, gps_gap_s, gps_error_m)
+                VALUES ((SELECT MAX(id) FROM trips),?,?,?,0.0,'passage',?,?,?,?)
+            """, p)
+    return len(new) + len(gone)
+
+
+def build_route_day(conn, route_code: str, service_date: str,
+                    source: str | None = None, terminal_prior=None) -> list[dict]:
+    """The trips of one route and day from stop_passages. Only reads."""
+    source = source or _passage_source()
     # route stop_order bounds
     bounds = conn.execute(
         "SELECT MIN(stop_order) lo, MAX(stop_order) hi FROM stops WHERE route_code=?",
         (route_code,)
     ).fetchone()
     if not bounds or bounds["lo"] is None:
-        return {"route_code": route_code, "trips": 0, "departures": 0, "distinct_vehicles": 0}
+        return []
     lo, hi = bounds["lo"], bounds["hi"]
 
     # LOOP ROUTE DETECTION: some routes (e.g. 619) end at the same terminal
@@ -705,7 +778,7 @@ def reconstruct_route_day_from_passages(conn, route_code: str, service_date: str
         "SELECT median_trip_duration_mins, duration_samples FROM route_rotation WHERE route_code=?",
         (route_code,)).fetchone()
     route_duration = prior_median(row["duration_samples"], service_date,
-                                  row["median_trip_duration_mins"]) if row else None
+                                  row["median_trip_duration_mins"], first_day=True) if row else None
 
     # Read passages in an EXTENDED window: the service day plus a few hours past
     # its 04:00 end, so a trip that departs before 04:00 but finishes after it
@@ -750,8 +823,7 @@ def reconstruct_route_day_from_passages(conn, route_code: str, service_date: str
     for r in rows:
         by_vehicle[r["vehicle_no"]].append(r)
 
-    n_trips = n_departures = 0
-    distinct_vehicles = set()
+    built = []
 
     zone = timedelta(minutes=MAX_BOUNDARY_ZONE_MINS)
     schedules = {}
@@ -979,41 +1051,12 @@ def reconstruct_route_day_from_passages(conn, route_code: str, service_date: str
             if not keep:
                 continue
 
-            started_at = started_dt.isoformat()
-            ended_at = last_dt.isoformat()          # last observed passage (NOT NULL)
-            terminus_val = terminus_dt.isoformat() if terminus_dt else None
-            stop_count = len(trip)
+            built.append({
+                "vehicle_no": vehicle_no,
+                "started_at": started_dt.isoformat(),
+                "ended_at": last_dt.isoformat(),          # last observed passage (NOT NULL)
+                "terminus_arrived_at": terminus_dt.isoformat() if terminus_dt else None,
+                "points": trip,
+            })
 
-            cur = conn.execute("""
-                INSERT INTO trips
-                    (route_code, vehicle_no, service_date, started_at, ended_at,
-                     terminus_arrived_at, stop_count, computed_at)
-                VALUES (?,?,?,?,?,?,?,?)
-            """, (route_code, vehicle_no, service_date,
-                  started_at, ended_at, terminus_val, stop_count, computed_at))
-            trip_id = cur.lastrowid
-            n_trips += 1
-            distinct_vehicles.add(vehicle_no)
-
-            for p in trip:
-                conn.execute("""
-                    INSERT INTO trip_stop_times
-                        (trip_id, stop_code, stop_order, passed_at, distance_m, method, source_method,
-                         gps_anchor, gps_gap_s, gps_error_m)
-                    VALUES (?,?,?,?,?,?,?,?,?,?)
-                """, (trip_id, p["stop_code"], p["stop_order"], p["passed_at"],
-                      0.0, "passage", p["method"], p["gps_anchor"], p["gps_gap_s"], p["gps_error_m"]))
-
-            conn.execute("""
-                INSERT INTO vehicle_departures
-                    (vehicle_no, route_code, service_date, departed_at, trip_id, computed_at)
-                VALUES (?,?,?,?,?,?)
-            """, (vehicle_no, route_code, service_date, started_at, trip_id, computed_at))
-            n_departures += 1
-
-    return {
-        "route_code":        route_code,
-        "trips":             n_trips,
-        "departures":        n_departures,
-        "distinct_vehicles": len(distinct_vehicles),
-    }
+    return built

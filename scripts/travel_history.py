@@ -34,7 +34,7 @@ def _load_buckets(raw) -> dict[str, list[float]]:
     return {}
 
 
-def prior_median(raw, service_date, fallback=None):
+def prior_median(raw, service_date, fallback=None, *, first_day=False):
     """Treat the current day as provisional, even on the hundredth refresh.
 
     Reserve one slot of the rolling history for today's sample bucket. Thus
@@ -47,7 +47,8 @@ def prior_median(raw, service_date, fallback=None):
     values = [v for day in days[-(SAMPLE_DAYS - 1):] for v in buckets[day] if v > 0]
     if not values:
         values = [v for v in buckets.get("legacy", []) if v > 0]
-    if not values:
-        # First day of a route: without any duration, long trips are cut in two.
+    if not values and first_day:
+        # Trip durations only: without any, long trips are cut in two. Anything
+        # else learned today would move the results a little with every update.
         values = [v for v in buckets.get(service_date, []) if v > 0]
     return statistics.median(values) if values else None

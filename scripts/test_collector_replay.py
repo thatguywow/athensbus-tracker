@@ -105,7 +105,8 @@ class HistoryTests(unittest.TestCase):
         history = {"2026-12-17": [12, 14], "2026-12-18": [100], "2026-12-19": [200]}
         self.assertEqual(prior_median(json.dumps(history), "2026-12-18"), 13)
         # The first day of a route has only itself.
-        self.assertEqual(prior_median(json.dumps(history), "2026-12-17", 999), 13)
+        self.assertEqual(prior_median(json.dumps(history), "2026-12-17", 999, first_day=True), 13)
+        self.assertIsNone(prior_median(json.dumps(history), "2026-12-17", 999))
         self.assertIsNone(prior_median(json.dumps(history), "2026-12-16", 999))
 
 
@@ -243,11 +244,11 @@ class Replay(unittest.TestCase):
               VALUES('R','2026-12-18','2026-12-18T23:00:00+00:00');
         """)
 
-        def fail(conn, *args):
-            conn.execute("DELETE FROM trips")
-            raise RuntimeError("interrupted rebuild")
+        def fail(conn, writes, *args):
+            writes.execute("DELETE FROM trips")
+            writes.execute("INSERT INTO no_such_table VALUES (1)")
 
-        with patch.object(report, "reconstruct_route_day", fail), self.assertLogs("compute_daily_report"):
+        with patch.object(report, "store_route_day", fail), self.assertLogs("db"):
             report._compute_one_day(day, db.now_utc_iso(), full=True)
         self.assertEqual(self.conn.execute("SELECT COUNT(*) FROM trips").fetchone()[0], 1)
         self.assertEqual(report._routes_needing_recompute(self.conn, ["R"], day), ["R"])

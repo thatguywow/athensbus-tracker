@@ -46,6 +46,7 @@ from bisect import bisect_left, bisect_right
 from datetime import date, datetime, timedelta
 
 import db
+from db import RouteWriter, Writes
 from travel_history import SAMPLE_DAYS, _load_buckets, prior_median
 
 log = logging.getLogger("rotation_slots")
@@ -217,7 +218,7 @@ def measure_headway(conn, route_code: str, service_date: str) -> float | None:
     return statistics.median(gaps) if gaps else None
 
 
-def _accumulate_segment_times(conn, route_code, service_date, computed_at,
+def _accumulate_segment_times(conn, out, route_code, service_date, computed_at,
                               route_duration: float | None = None):
     """
     For each vehicle that passed the ORIGIN (stop_order = min) and one or more
@@ -309,16 +310,19 @@ def _accumulate_segment_times(conn, route_code, service_date, computed_at,
             (route_code, stop_order)).fetchone()
         buckets = _store_buckets(_load_buckets(row["samples"] if row else None),
                                  service_date, samples)
+        packed = json.dumps(buckets)
+        if row and row["samples"] == packed:
+            continue
         existing = _flat(buckets)
         median_mins = round(statistics.median(existing), 2) if existing else None
-        conn.execute("""
+        out.execute("""
             INSERT INTO segment_times (route_code, stop_order, median_mins, samples, last_updated)
             VALUES (?,?,?,?,?)
             ON CONFLICT(route_code, stop_order) DO UPDATE SET
                 median_mins=excluded.median_mins,
                 samples=excluded.samples,
                 last_updated=excluded.last_updated
-        """, (route_code, stop_order, median_mins, json.dumps(buckets), computed_at))
+        """, (route_code, stop_order, median_mins, packed, computed_at))
 
 
 def learn_segments_from_gps(conn, service_date: str, computed_at: str) -> dict:
@@ -419,7 +423,7 @@ def learn_segments_from_gps(conn, service_date: str, computed_at: str) -> dict:
              n_seg, len(routes))
     return {"routes": len(routes), "segments": n_seg}
 
-def update_route_rotation(conn, route_code: str, service_date: str,
+def update_route_rotation(conn, out, route_code: str, service_date: str,
                           computed_at: str) -> dict | None:
     """
     Update the persistent route_rotation record with today's observations,
@@ -462,9 +466,9 @@ def update_route_rotation(conn, route_code: str, service_date: str,
     # gives an accurate offset both for departure back-calculation (origin side)
     # and for arrival estimation (terminus side, as duration − segment).
     known_duration = prior_median(row["duration_samples"], service_date,
-                                  row["median_trip_duration_mins"]) if row else None
+                                  row["median_trip_duration_mins"], first_day=True) if row else None
     try:
-        _accumulate_segment_times(conn, route_code, service_date, computed_at,
+        _accumulate_segment_times(conn, out, route_code, service_date, computed_at,
                                   known_duration)
     except Exception:
         pass
@@ -494,7 +498,12 @@ def update_route_rotation(conn, route_code: str, service_date: str,
     else:
         confidence = 1
 
-    conn.execute("""
+    learned = (slot_count, cycle_mins, round(headway, 2), median_duration,
+               json.dumps(dur_buckets), json.dumps(cycle_buckets))
+    known = row and (row["slot_count"], row["median_cycle_mins"], row["median_headway_mins"],
+                     row["median_trip_duration_mins"], row["duration_samples"], row["cycle_samples"])
+    if known != learned:
+        out.execute("""
         INSERT INTO route_rotation
             (route_code, slot_count, median_cycle_mins, median_headway_mins,
              median_trip_duration_mins, duration_samples,
@@ -509,19 +518,21 @@ def update_route_rotation(conn, route_code: str, service_date: str,
             confidence_days=excluded.confidence_days,
             cycle_samples=excluded.cycle_samples,
             last_updated=excluded.last_updated
-    """, (route_code, slot_count, cycle_mins, round(headway,2),
-          median_duration, json.dumps(dur_buckets),
-          confidence, json.dumps(cycle_buckets), computed_at))
+    """, (route_code, *learned[:5], confidence, learned[5], computed_at))
 
     # Also store per-day pattern for reference
-    conn.execute("""
+    pattern = (slot_count, round(headway, 2), cycle_mins)
+    stored = conn.execute("SELECT slot_count, headway_mins, cycle_mins FROM rotation_patterns "
+                          "WHERE route_code=? AND service_date=?", (route_code, service_date)).fetchone()
+    if not stored or tuple(stored) != pattern:
+        out.execute("""
         INSERT INTO rotation_patterns
             (route_code, service_date, slot_count, headway_mins, cycle_mins, computed_at)
         VALUES (?,?,?,?,?,?)
         ON CONFLICT(route_code, service_date) DO UPDATE SET
             slot_count=excluded.slot_count, headway_mins=excluded.headway_mins,
             cycle_mins=excluded.cycle_mins, computed_at=excluded.computed_at
-    """, (route_code, service_date, slot_count, round(headway,2), cycle_mins, computed_at))
+    """, (route_code, service_date, *pattern, computed_at))
 
     return {"slot_count": slot_count, "headway_mins": round(headway,2),
             "cycle_mins": cycle_mins, "confidence_days": confidence}
@@ -715,29 +726,61 @@ def slot_candidates(conn, route_code: str, service_date: str):
                ) AS dep_observed
         FROM trips t
         WHERE t.route_code=? AND t.service_date=?
-        ORDER BY t.started_at
+        ORDER BY t.started_at, t.vehicle_no, t.id
     """, (route_code, service_date)).fetchall()
 
 
-def assign_slots(conn, route_code: str, service_date: str,
+def assign_slots(conn, out, route_code: str, service_date: str,
                  slot_count: int, computed_at: str) -> dict:
-    # Οι αλλαγές βάρδιας ΞΑΝΑΫΠΟΛΟΓΙΖΟΝΤΑΙ κάθε φορά, άρα οι παλιές πρέπει να
-    # φύγουν πρώτα. Χωρίς αυτό το DELETE, το compute τρέχει ~96 φορές τη μέρα
-    # και ΠΡΟΣΘΕΤΕΙ τις ίδιες αλλαγές σε κάθε πέρασμα: μετρημένα ~2.500
-    # εγγραφές ανά εκτέλεση × 96 = ~240.000 σειρές/ημέρα, για πάντα. Καμία
-    # άλλη διαδρομή του κώδικα δεν άγγιζε ποτέ αυτόν τον πίνακα — ούτε η
-    # reconstruct_route_day_from_passages (καθαρίζει trips/slot_assignments/
-    # vehicle_departures) ούτε η purge_old_data.
-    conn.execute("DELETE FROM slot_handoffs WHERE route_code=? AND service_date=?",
-                 (route_code, service_date))
+    """Match trips with the timetable. Only differences go to `out`."""
+    slots, handoffs = _match_slots(conn, route_code, service_date, slot_count)
 
-    # Chain adjustments may request a new assignment without rebuilding
-    # every trip. Remove old holders before replacing this route's grid.
-    conn.execute("DELETE FROM slot_assignments WHERE route_code=? AND service_date=?",
-                 (route_code, service_date))
+    stored = {r[0]: tuple(r)[1:] for r in conn.execute(
+        "SELECT trip_id, slot_number, scheduled_departure, departure_deviation_mins "
+        "FROM slot_assignments WHERE route_code=? AND service_date=?", (route_code, service_date))}
+    for trip_id in stored.keys() - slots.keys():
+        out.execute("DELETE FROM slot_assignments WHERE trip_id=?", (trip_id,))
+    for trip_id, slot in slots.items():
+        if stored.get(trip_id) != slot:
+            out.execute("""
+            INSERT INTO slot_assignments
+                (trip_id, route_code, service_date, slot_number,
+                 scheduled_departure, departure_deviation_mins, computed_at)
+            VALUES (?,?,?,?,?,?,?)
+            ON CONFLICT(trip_id) DO UPDATE SET
+                slot_number=excluded.slot_number,
+                scheduled_departure=excluded.scheduled_departure,
+                departure_deviation_mins=excluded.departure_deviation_mins,
+                computed_at=excluded.computed_at
+        """, (trip_id, route_code, service_date, *slot, computed_at))
+
+    # A unique index allows one row per slot, pair of buses and time. The first counts.
+    wanted: dict[tuple, float | None] = {}
+    for *key, gap in handoffs:
+        wanted.setdefault(tuple(key), gap)
+    stored = {tuple(r)[1:5]: (r[0], r[5]) for r in conn.execute(
+        "SELECT id, slot_number, outgoing_vehicle, incoming_vehicle, handoff_time, gap_mins "
+        "FROM slot_handoffs WHERE route_code=? AND service_date=?", (route_code, service_date))}
+    for key, (row_id, gap) in stored.items():
+        if key not in wanted or wanted[key] != gap:
+            out.execute("DELETE FROM slot_handoffs WHERE id=?", (row_id,))
+    for key, gap in wanted.items():
+        if key not in stored or stored[key][1] != gap:
+            out.execute("""
+                        INSERT OR IGNORE INTO slot_handoffs
+                            (route_code, service_date, slot_number,
+                             outgoing_vehicle, incoming_vehicle,
+                             handoff_time, gap_mins, computed_at)
+                        VALUES (?,?,?,?,?,?,?,?)
+                    """, (route_code, service_date, *key, gap, computed_at))
+    return {"assigned": len(slots), "handoffs": len(handoffs)}
+
+
+def _match_slots(conn, route_code: str, service_date: str, slot_count: int):
+    """{trip: (slot, scheduled time, deviation)} and the changes of bus. Only reads."""
     grid = build_slot_grid(conn, route_code, service_date, slot_count)
     if not grid:
-        return {"assigned": 0, "handoffs": 0}
+        return {}, []
 
     sched_mins = [_time_to_mins(g["departure_time"]) for g in grid]
 
@@ -751,7 +794,7 @@ def assign_slots(conn, route_code: str, service_date: str,
     trip_rows = slot_candidates(conn, route_code, service_date)
 
     if not trip_rows:
-        return {"assigned": 0, "handoffs": 0}
+        return {}, []
 
     # ΟΛΑ τα δρομολόγια μπαίνουν στην αντιστοίχιση (βλ. σχόλιο δύο φάσεων στην
     # κορυφή). Το dep_observed ΒΑΘΜΟΛΟΓΕΙ — δεν αποκλείει: ένα δρομολόγιο που
@@ -771,7 +814,7 @@ def assign_slots(conn, route_code: str, service_date: str,
     assignment = upgrade_slots_by_coverage(assignment, actual_mins,
                                            sched_mins, quals)
 
-    n_assigned = n_handoffs = 0
+    slots, handoffs = {}, []
     last_vehicle_per_slot: dict[int, tuple[str, str]] = {}
 
     for trip, sched_idx, amins in zip(trip_rows, assignment, actual_mins):
@@ -790,19 +833,7 @@ def assign_slots(conn, route_code: str, service_date: str,
                 continue
             deviation = None
 
-        conn.execute("""
-            INSERT INTO slot_assignments
-                (trip_id, route_code, service_date, slot_number,
-                 scheduled_departure, departure_deviation_mins, computed_at)
-            VALUES (?,?,?,?,?,?,?)
-            ON CONFLICT(trip_id) DO UPDATE SET
-                slot_number=excluded.slot_number,
-                scheduled_departure=excluded.scheduled_departure,
-                departure_deviation_mins=excluded.departure_deviation_mins,
-                computed_at=excluded.computed_at
-        """, (trip["id"], route_code, service_date, slot_num,
-              sched_time, deviation, computed_at))
-        n_assigned += 1
+        slots[trip["id"]] = (slot_num, sched_time, deviation)
 
         # Handoff detection
         if slot_num in last_vehicle_per_slot:
@@ -814,31 +845,20 @@ def assign_slots(conn, route_code: str, service_date: str,
                 except Exception:
                     gap = None
                 if gap is None or gap >= MIN_HANDOFF_GAP_MINS:
-                    # OR IGNORE: ζευγάρι με το μοναδικό ευρετήριο που στήνει η
-                    # db._migrate. Το DELETE στην κορυφή κάνει ήδη τη δουλειά·
-                    # αυτό είναι το δίχτυ αν μια εκτέλεση κοπεί στη μέση.
-                    conn.execute("""
-                        INSERT OR IGNORE INTO slot_handoffs
-                            (route_code, service_date, slot_number,
-                             outgoing_vehicle, incoming_vehicle,
-                             handoff_time, gap_mins, computed_at)
-                        VALUES (?,?,?,?,?,?,?,?)
-                    """, (route_code, service_date, slot_num,
-                          prev_veh, trip["vehicle_no"], trip["started_at"],
-                          round(gap,1) if gap else None, computed_at))
-                    n_handoffs += 1
+                    handoffs.append((slot_num, prev_veh, trip["vehicle_no"], trip["started_at"],
+                                     round(gap, 1) if gap else None))
 
         last_vehicle_per_slot[slot_num] = (trip["vehicle_no"],
                                            trip["ended_at"] or trip["started_at"])
 
-    return {"assigned": n_assigned, "handoffs": n_handoffs}
+    return slots, handoffs
 
 
 # ── vehicle activity ─────────────────────────────────────────────────────────
 
 def build_vehicle_activity(conn, service_date: str, computed_at: str):
-    conn.execute("DELETE FROM vehicle_activity WHERE service_date=?", (service_date,))
-    rows = conn.execute("""
+    wanted = {}
+    for r in conn.execute("""
         SELECT t.vehicle_no, t.route_code, sa.slot_number,
                COUNT(*) AS trip_count,
                MIN(t.started_at) AS first_dep, MAX(t.started_at) AS last_dep,
@@ -849,34 +869,42 @@ def build_vehicle_activity(conn, service_date: str, computed_at: str):
         WHERE t.service_date=?
         GROUP BY t.vehicle_no, t.route_code, sa.slot_number
         ORDER BY t.vehicle_no, t.route_code
-    """, (service_date,)).fetchall()
-
-    for r in rows:
-        conn.execute("""
+    """, (service_date,)):
+        wanted[tuple(r)[:3]] = (r["trip_count"], r["first_dep"], r["last_dep"],
+                                round(r["total_mins"] or 0, 1))
+    out, kept = Writes(), set()
+    for r in conn.execute("""
+            SELECT id, vehicle_no, route_code, slot_number, trip_count,
+                   first_departure, last_departure, total_mins
+            FROM vehicle_activity WHERE service_date=?""", (service_date,)):
+        key = tuple(r)[1:4]
+        if key not in kept and wanted.get(key) == tuple(r)[4:]:
+            kept.add(key)
+        else:
+            out.execute("DELETE FROM vehicle_activity WHERE id=?", (r["id"],))
+    for key, values in wanted.items():
+        if key not in kept:
+            out.execute("""
             INSERT INTO vehicle_activity
-                (vehicle_no, service_date, route_code, slot_number,
+                (vehicle_no, route_code, slot_number, service_date,
                  trip_count, first_departure, last_departure, total_mins, computed_at)
             VALUES (?,?,?,?,?,?,?,?,?)
-            ON CONFLICT(vehicle_no, service_date, route_code, slot_number)
-            DO UPDATE SET trip_count=excluded.trip_count,
-                first_departure=excluded.first_departure,
-                last_departure=excluded.last_departure,
-                total_mins=excluded.total_mins,
-                computed_at=excluded.computed_at
-        """, (r["vehicle_no"], service_date, r["route_code"], r["slot_number"],
-              r["trip_count"], r["first_dep"], r["last_dep"],
-              round(r["total_mins"] or 0, 1), computed_at))
+        """, (*key, service_date, *values, computed_at))
+    out.apply(conn)
 
 
 # ── persistent slot definitions (typical times per slot) ─────────────────────
 
-def update_slot_definitions(conn, route_code: str, service_date: str,
+def update_slot_definitions(conn, out, route_code: str, service_date: str,
                             slot_count: int, computed_at: str):
     grid = build_slot_grid(conn, route_code, service_date, slot_count)
     by_slot: dict[int, list[str]] = {}
     for g in grid:
         by_slot.setdefault(g["slot_number"], []).append(g["departure_time"])
 
+    stored = {r[0]: (r[1], r[2]) for r in conn.execute(
+        "SELECT slot_number, typical_first_dep, typical_interval_mins "
+        "FROM slot_definitions WHERE route_code=?", (route_code,))}
     for slot_num, times in by_slot.items():
         times.sort()
         first_dep = times[0][:5]
@@ -886,7 +914,9 @@ def update_slot_definitions(conn, route_code: str, service_date: str,
             if t2 > t1:
                 intervals.append(t2-t1)
         avg_interval = round(statistics.mean(intervals),1) if intervals else None
-        conn.execute("""
+        if stored.get(slot_num) == (first_dep, avg_interval):
+            continue
+        out.execute("""
             INSERT INTO slot_definitions
                 (route_code, slot_number, typical_first_dep,
                  typical_interval_mins, last_updated)
@@ -901,26 +931,24 @@ def update_slot_definitions(conn, route_code: str, service_date: str,
 # ── orchestration ────────────────────────────────────────────────────────────
 
 def compute_all_slots(conn, service_date: str, computed_at: str,
-                      route_codes: list[str] | None = None, *, commit_routes=False) -> dict:
+                      route_codes: list[str] | None = None) -> dict:
     """
     Slot computation is per route, so an incremental caller may pass the subset
     whose inputs changed; the rest keep their (identical) stored assignments.
     The vehicle-activity rebuild at the end always covers the whole day.
+
+    Each route is computed without a lock. Its differences are then written
+    together with those of other routes, see RouteWriter.
     """
     if route_codes is None:
-        routes = [dict(r) for r in
-                  conn.execute("SELECT route_code FROM routes").fetchall()]
-    else:
-        routes = [{"route_code": rc} for rc in route_codes]
+        route_codes = [r["route_code"] for r in
+                       conn.execute("SELECT route_code FROM routes").fetchall()]
     n_patterns = n_assigned = n_handoffs = 0
-
-    failed = set()
-    for r in routes:
-        rc = r["route_code"]
+    writer = RouteWriter(conn, "Slot computation")
+    for rc in route_codes:
         try:
-            if commit_routes:
-                conn.execute("BEGIN IMMEDIATE")
-            rot = update_route_rotation(conn, rc, service_date, computed_at)
+            out = Writes()
+            rot = update_route_rotation(conn, out, rc, service_date, computed_at)
             if rot:
                 n_patterns += 1
                 slot_count = rot["slot_count"]
@@ -944,22 +972,21 @@ def compute_all_slots(conn, service_date: str, computed_at: str,
                     "WHERE route_code=? AND schedule_date=?",
                     (rc, service_date)).fetchone()["c"]
                 if not n_sched:
-                    if commit_routes:
-                        conn.commit()
+                    # Its timetable may have been withdrawn during the day.
+                    assign_slots(conn, out, rc, service_date, 1, computed_at)
+                    writer.add(rc, out)
                     continue
                 slot_count = 1
-            result = assign_slots(conn, rc, service_date, slot_count, computed_at)
-            update_slot_definitions(conn, rc, service_date, slot_count, computed_at)
-            if commit_routes:
-                conn.commit()
+            result = assign_slots(conn, out, rc, service_date, slot_count, computed_at)
+            update_slot_definitions(conn, out, rc, service_date, slot_count, computed_at)
+            writer.add(rc, out)
             n_assigned += result["assigned"]
             n_handoffs += result["handoffs"]
         except Exception as e:
-            if commit_routes:
-                conn.rollback()
-            failed.add(rc)
-            log.warning("Slot computation failed for route %s: %s", rc, e)
-        conn.commit()                   # short transactions, the poller writes too
+            writer.fail(rc, e)
+    writer.flush()
 
     build_vehicle_activity(conn, service_date, computed_at)
-    return {"failed": failed, "patterns": n_patterns, "assigned": n_assigned, "handoffs": n_handoffs}
+    conn.commit()
+    return {"failed": writer.failed, "patterns": n_patterns, "assigned": n_assigned,
+            "handoffs": n_handoffs}

@@ -4,7 +4,7 @@ import unittest
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
-from chain_consistency import _bound_open_starts
+from chain_consistency import _bound_open_starts, _load, _save
 from trip_reconstruction_passages import _departure_cluster
 
 DAY = "2026-12-18"
@@ -118,6 +118,11 @@ class TimelineTests(unittest.TestCase):
         self.arrival(41, "U")
         self.assertEqual(self.select(), self.trip)
 
+    def bound(self):
+        trips = _load(self.db, DAY)
+        _bound_open_starts(trips)
+        return _save(self.db, trips)
+
     def test_open_departure_bound(self):
         self.db.execute("""INSERT INTO trips(route_code,vehicle_no,service_date,started_at,
                          ended_at,terminus_arrived_at,stop_count,computed_at)
@@ -132,12 +137,12 @@ class TimelineTests(unittest.TestCase):
             self.db.execute("""INSERT INTO vehicle_departures(vehicle_no,route_code,service_date,
                              departed_at,trip_id,computed_at) VALUES ('bus','B',?,?,?,?)""",
                             (DAY,stamp(dep),key,stamp(40)))
-            _bound_open_starts(self.db, DAY)
+            self.assertEqual(self.bound(), {"B"} if expected != dep else set())
             row = self.db.execute("""SELECT started_at,departed_at,terminus_arrived_at
                                   FROM trips t JOIN vehicle_departures v ON t.id=v.trip_id
                                   WHERE t.id=?""", (key,)).fetchone()
             self.assertEqual(tuple(row), (stamp(expected),stamp(expected),None))
-            self.assertEqual(_bound_open_starts(self.db, DAY), set())
+            self.assertEqual(self.bound(), set())
 
 
 if __name__ == "__main__":

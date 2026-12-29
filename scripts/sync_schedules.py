@@ -276,25 +276,37 @@ def main():
                     # παραλλαγή. Παρατηρήθηκε στη γραμμή 500: το πρόγραμμα
                     # μετακινήθηκε στη διαδρομή 5909 αλλά η 1890 κράτησε τις
                     # παλιές 5 αναχωρήσεις.
+                    old = conn.execute(
+                        "SELECT route_code, departure_time, raw_sdd_code, last_synced "
+                        f"FROM scheduled_trips WHERE route_code IN ({marks}) "
+                        "AND schedule_date=?", (*same_dir, today)).fetchall()
+                    code = route["route_code"]
+                    same = (sorted((r[0], r[1], r[2] or "") for r in old)
+                            == sorted((code, t, s) for s, t in new_times))
+                    total_inserted += len(new_times)
+                    # Rows of the day before must become rows of today once,
+                    # or the safety nets above keep ignoring them.
+                    if same and all(r["last_synced"] >= _day_start_utc(today) for r in old):
+                        continue
                     conn.execute(
                         "DELETE FROM scheduled_trips WHERE schedule_date=? "
                         f"AND route_code IN ({marks})",
                         [today] + same_dir)
-                    for sdd_code, dep_time in new_times:
-                        conn.execute(
-                            """
-                            INSERT INTO scheduled_trips
-                                (route_code, schedule_date, departure_time,
-                                 raw_sdd_code, last_synced)
-                            VALUES (?, ?, ?, ?, ?)
-                            ON CONFLICT(route_code, schedule_date,
-                                        departure_time, raw_sdd_code)
-                            DO UPDATE SET last_synced = excluded.last_synced
-                            """,
-                            (route["route_code"], today, dep_time,
-                             sdd_code, synced_at),
-                        )
-                        total_inserted += 1
+                    conn.executemany("""
+                        INSERT INTO scheduled_trips
+                            (route_code, schedule_date, departure_time,
+                             raw_sdd_code, last_synced)
+                        VALUES (?, ?, ?, ?, ?)
+                        """, [(code, today, t, s, synced_at) for s, t in new_times])
+                    # Tell the recalculation which routes got other times. A
+                    # route that lost its timetable changed as well.
+                    before, after = {}, {code: {t for _, t in new_times}}
+                    for r in old:
+                        before.setdefault(r["route_code"], set()).add(r["departure_time"])
+                    conn.executemany(
+                        "INSERT INTO schedule_changes (route_code, schedule_date) VALUES (?,?)",
+                        [(rc, today) for rc in sorted(before.keys() | after.keys())
+                         if before.get(rc, set()) != after.get(rc, set())])
 
                 # Never wait for OASA with the database locked. The poller
                 # gives up after five seconds and loses the crossing.

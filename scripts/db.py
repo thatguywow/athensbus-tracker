@@ -26,6 +26,62 @@ def get_connection() -> sqlite3.Connection:
     return conn
 
 
+class Writes(list):
+    """Statements collected without a lock, and applied in one short transaction."""
+
+    def execute(self, sql, params=()):
+        self.append((sql, params))
+
+    def apply(self, conn):
+        for sql, params in self:
+            conn.execute(sql, params)
+
+
+class RouteWriter:
+    """
+    Writes the differences of many routes in few transactions.
+
+    A commit waits for the disk, 45 ms on the VPS, and one update used to
+    commit about 1,700 times. The poller only needs short locks, not one
+    per route: at most `ROWS` statements are written under one lock.
+    """
+    ROWS = 2000
+
+    def __init__(self, conn, what: str):
+        self.conn, self.what, self.waiting, self.failed = conn, what, [], set()
+
+    def add(self, route_code: str, writes: Writes):
+        if writes:
+            self.waiting.append((route_code, writes))
+            if sum(len(w) for _, w in self.waiting) >= self.ROWS:
+                self.flush()
+
+    def fail(self, route_code: str, error):
+        self.conn.rollback()
+        log.warning("%s failed for %s: %s", self.what, route_code, error)
+        self.failed.add(route_code)
+
+    def _write(self, group):
+        with self.conn:
+            self.conn.execute("BEGIN IMMEDIATE")
+            for _, writes in group:
+                writes.apply(self.conn)
+
+    def flush(self):
+        group, self.waiting = self.waiting, []
+        if not group:
+            return
+        try:
+            self._write(group)
+        except Exception:
+            # One bad route must not take the others with it.
+            for one in group:
+                try:
+                    self._write([one])
+                except Exception as e:
+                    self.fail(one[0], e)
+
+
 def ensure_schema():
     conn = get_connection()
     try:
@@ -117,6 +173,8 @@ def _migrate(conn):
     # προόδου δίπλα σε στάση — πληροφορία που ο ΟΑΣΑ δεν δημοσιεύει καθόλου.
     add_column("stop_passages", "dwell_s", "REAL")
     add_column("trip_stop_times", "source_method", "TEXT")
+    add_column("trips", "built_started_at", "TEXT")
+    add_column("trips", "built_arrived_at", "TEXT")
 
     # Loop-route fix: rebuild stop_passages if its UNIQUE key predates
     # stop_order (see _migrate_passages_unique).

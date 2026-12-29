@@ -140,7 +140,7 @@ def generate_for_date(conn, service_date: str):
         LEFT JOIN routes r ON r.route_code = va.route_code
         LEFT JOIN lines l ON l.line_code = r.line_code
         WHERE va.service_date = ?
-        ORDER BY CAST(va.vehicle_no AS INTEGER), va.vehicle_no, va.route_code
+        ORDER BY CAST(va.vehicle_no AS INTEGER), va.vehicle_no, va.route_code, va.slot_number
     """, (service_date,)).fetchall():
         va_rows.append({
             "vehicle_no":      r["vehicle_no"],
@@ -164,7 +164,7 @@ def generate_for_date(conn, service_date: str):
     for r in conn.execute("""
         SELECT DISTINCT t.route_code, sa.slot_number, t.vehicle_no
         FROM slot_assignments sa JOIN trips t ON t.id=sa.trip_id
-        WHERE t.service_date=? ORDER BY t.started_at
+        WHERE t.service_date=? ORDER BY t.started_at, t.route_code, t.vehicle_no
     """, (service_date,)).fetchall():
         key = (r["route_code"], r["slot_number"])
         if key not in known_vehicles:
@@ -247,7 +247,7 @@ def generate_for_date(conn, service_date: str):
         LEFT JOIN lines  l ON l.line_code  = r.line_code
         WHERE t.service_date = ?
           AND NOT EXISTS (SELECT 1 FROM slot_assignments sa WHERE sa.trip_id = t.id)
-        ORDER BY t.started_at
+        ORDER BY t.started_at, t.route_code, t.vehicle_no
     """, (service_date,)).fetchall():
         # «Εκτός προγράμματος» έχει νόημα ΜΟΝΟ αν υπάρχει πρόγραμμα να είσαι
         # εκτός του. Αν η διαδρομή δεν έχει ΚΑΜΙΑ δημοσιευμένη ώρα σήμερα, το

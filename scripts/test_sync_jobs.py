@@ -86,6 +86,38 @@ class SyncJobsTest(unittest.TestCase):
             self.sync("2026-12-28T07:00", reply(times))
         self.assertEqual(self.stored(), [("B", t) for t in times])
 
+    def test_the_hourly_sync_writes_only_real_changes(self):
+        def rows():
+            return [tuple(r) for r in self.conn.execute("SELECT * FROM scheduled_trips ORDER BY id")]
+
+        def told():
+            out = [r[0] for r in self.conn.execute("SELECT route_code FROM schedule_changes ORDER BY id")]
+            self.conn.execute("DELETE FROM schedule_changes")
+            self.conn.commit()
+            return out
+        self.sync("2026-12-28T05:00", reply(["05:00", "06:00"]))
+        self.assertEqual(told(), ["A"])
+        first = rows()
+        self.sync("2026-12-28T06:00", reply(["05:00", "06:00", "06:00"]))
+        self.assertEqual((rows(), told()), (first, []))
+        self.sync("2026-12-28T07:00", reply(["05:00", "06:10"]))
+        self.assertEqual((self.stored(), told()), ([("A", "05:00"), ("A", "06:10")], ["A"]))
+        with mock.patch.object(sync_schedules, "_pick_variant", side_effect=lambda c, routes, way, day:
+                               next((r for r in routes if r["route_code"] == "B" and way == "1"), None)):
+            self.sync("2026-12-28T08:00", reply(["05:00", "06:10"]))
+        # Route A lost its timetable, so both must be recalculated.
+        self.assertEqual((self.stored(), told()), ([("B", "05:00"), ("B", "06:10")], ["A", "B"]))
+
+    def test_the_same_times_from_the_day_before_count_as_today_without_a_recalculation(self):
+        self.conn.execute(
+            "INSERT INTO scheduled_trips (route_code,schedule_date,departure_time,raw_sdd_code,last_synced) "
+            "VALUES ('A','2026-12-28','05:00:00','05:00','2026-12-27T22:11:00+00:00')")
+        self.conn.commit()
+        self.sync("2026-12-28T05:00", reply(["05:00"]))
+        row = self.conn.execute("SELECT last_synced FROM scheduled_trips").fetchone()
+        self.assertEqual(row[0], "2026-12-28T05:00:00+00:00")
+        self.assertEqual(self.conn.execute("SELECT COUNT(*) FROM schedule_changes").fetchone()[0], 0)
+
     def test_a_404_does_not_end_the_job(self):
         self.sync("2026-12-28T05:00", [])
         last = self.conn.execute("SELECT status FROM job_runs ORDER BY id DESC").fetchone()

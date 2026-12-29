@@ -94,7 +94,11 @@ CREATE TABLE IF NOT EXISTS trips (
     ended_at        TEXT NOT NULL,      -- ISO8601 UTC, last observed ping
     terminus_arrived_at TEXT,           -- arrival at terminus; NULL if trip never completed
     stop_count      INTEGER NOT NULL,
-    computed_at     TEXT NOT NULL
+    computed_at     TEXT NOT NULL,
+    -- Times from the passages of this trip alone, before chain_consistency
+    -- compares the trips of one bus. NULL on rows from before 2026-12-30.
+    built_started_at TEXT,
+    built_arrived_at TEXT
 );
 CREATE INDEX IF NOT EXISTS idx_trips_route_date   ON trips(route_code, service_date);
 CREATE INDEX IF NOT EXISTS idx_trips_vehicle_date ON trips(vehicle_no, service_date);
@@ -418,4 +422,26 @@ CREATE TABLE IF NOT EXISTS report_retry (
     service_date TEXT NOT NULL,
     route_code TEXT NOT NULL,
     PRIMARY KEY (service_date, route_code)
+) WITHOUT ROWID;
+-- Real changes of a timetable, for the recalculation. The hourly sync used to
+-- touch every row, and every route was recalculated once an hour.
+CREATE TABLE IF NOT EXISTS schedule_changes (
+    id            INTEGER PRIMARY KEY AUTOINCREMENT,
+    route_code    TEXT NOT NULL,
+    schedule_date TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS schedule_cursor (
+    service_date TEXT PRIMARY KEY,
+    change_id    INTEGER NOT NULL
+) WITHOUT ROWID;
+-- Fragments that chain_consistency removed. They count as trips of the bus as
+-- long as their route is not rebuilt, and come back if nothing covers them.
+CREATE TABLE IF NOT EXISTS dropped_fragments (
+    service_date TEXT NOT NULL,
+    route_code   TEXT NOT NULL,
+    vehicle_no   TEXT NOT NULL,
+    first_obs    TEXT NOT NULL,
+    last_obs     TEXT NOT NULL,
+    points       INTEGER NOT NULL,
+    PRIMARY KEY (service_date, route_code, vehicle_no, first_obs)
 ) WITHOUT ROWID;
