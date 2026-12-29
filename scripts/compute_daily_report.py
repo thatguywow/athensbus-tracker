@@ -297,6 +297,7 @@ def _compute_one_day(service_date: str, computed_at: str, full: bool = False):
                           computed_at))
                 except Exception as e:
                     log.warning("Stats rollup failed for %s: %s", rc, e)
+                conn.commit()
             conn.commit()
 
             purged = purge_old_data(conn, RETENTION_DAYS)

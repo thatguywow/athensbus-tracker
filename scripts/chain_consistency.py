@@ -232,6 +232,7 @@ def _reassert_duration_sanity(conn, service_date: str) -> tuple[int, set]:
 
 def tighten_chain(conn, service_date: str, computed_at: str) -> dict:
     dropped_routes = _drop_contained_fragments(conn, service_date)
+    conn.commit()                       # the poller writes in between
 
     # Every observed passage of every vehicle on this service day.
     # #9 CROSS-DAY: a vehicle finishing at 03:50 and starting again at 04:10
@@ -316,7 +317,9 @@ def tighten_chain(conn, service_date: str, computed_at: str) -> dict:
     # διαδρομής επέζησαν, ΟΛΕΣ διαδοχικά ζεύγη και 95 από τις 96 μέσα στο όριο
     # των 15 λεπτών — δηλαδή περιπτώσεις που ο κανόνας ΕΠΡΕΠΕ να είχε πιάσει.
     # Δεν έφταιγε ο κανόνας· έφταιγε ότι έτρεχε πολύ νωρίς.
+    conn.commit()
     n_handover, handover_routes = _resolve_handover_overlaps(conn, service_date)
+    conn.commit()
     affected |= handover_routes
 
     n_sane, sane_routes = _reassert_duration_sanity(conn, service_date)

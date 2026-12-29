@@ -98,6 +98,7 @@ CREATE TABLE IF NOT EXISTS trips (
 );
 CREATE INDEX IF NOT EXISTS idx_trips_route_date   ON trips(route_code, service_date);
 CREATE INDEX IF NOT EXISTS idx_trips_vehicle_date ON trips(vehicle_no, service_date);
+CREATE INDEX IF NOT EXISTS idx_trips_date         ON trips(service_date);
 
 CREATE TABLE IF NOT EXISTS trip_stop_times (
     id          INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -156,6 +157,7 @@ CREATE TABLE IF NOT EXISTS slot_assignments (
 );
 CREATE INDEX IF NOT EXISTS idx_sa_route_date ON slot_assignments(route_code, service_date);
 CREATE INDEX IF NOT EXISTS idx_sa_slot       ON slot_assignments(route_code, service_date, slot_number);
+CREATE INDEX IF NOT EXISTS idx_sa_date       ON slot_assignments(service_date);
 
 -- When a different vehicle takes over a slot mid-day (shift change / break / handoff)
 CREATE TABLE IF NOT EXISTS slot_handoffs (
@@ -270,6 +272,8 @@ CREATE TABLE IF NOT EXISTS stop_passages (
 );
 CREATE INDEX IF NOT EXISTS idx_passages_route_date ON stop_passages(route_code, service_date);
 CREATE INDEX IF NOT EXISTS idx_passages_vehicle ON stop_passages(vehicle_no, service_date);
+-- Finding expired rows must not read the whole table while holding the lock.
+CREATE INDEX IF NOT EXISTS idx_passages_time ON stop_passages(passed_at);
 
 -- ─────────── Normal (theoretical) timetable for three-way comparison ─────────
 -- The standard schedule that SHOULD run (Προβλεπόμενα), from getSchedLines with
