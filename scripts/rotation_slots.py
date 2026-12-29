@@ -977,6 +977,7 @@ def compute_all_slots(conn, service_date: str, computed_at: str,
                     continue
                 slot_count = 1
             result = assign_slots(conn, rc, service_date, slot_count, computed_at)
+            conn.commit()               # short transactions, the poller writes too
             n_assigned += result["assigned"]
             n_handoffs += result["handoffs"]
             update_slot_definitions(conn, rc, service_date, slot_count, computed_at)

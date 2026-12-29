@@ -214,8 +214,9 @@ def _compute_one_day(service_date: str, computed_at: str, full: bool = False):
                 except Exception as e:
                     log.warning("Trip reconstruction failed for %s: %s", rc, e)
                     errors.append(rc)
+                # Short transactions: the poller needs the write lock in between.
+                conn.commit()
                 if i % 50 == 0:
-                    conn.commit()
                     log.info("Trips: %d/%d routes", i, len(route_codes))
             conn.commit()
 

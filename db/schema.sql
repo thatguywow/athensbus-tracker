@@ -122,6 +122,10 @@ CREATE TABLE IF NOT EXISTS vehicle_departures (
 );
 CREATE INDEX IF NOT EXISTS idx_vd_date          ON vehicle_departures(service_date);
 CREATE INDEX IF NOT EXISTS idx_vd_vehicle_date  ON vehicle_departures(vehicle_no, service_date);
+-- Deleting a trip checks this foreign key. Without the index every deleted trip
+-- reads the whole table, and one recalculation takes over an hour.
+CREATE INDEX IF NOT EXISTS idx_vd_trip          ON vehicle_departures(trip_id);
+CREATE INDEX IF NOT EXISTS idx_vd_route_date    ON vehicle_departures(route_code, service_date);
 
 -- ─────────────────────── Rotation slots (kept forever) ──────────────────────────────
 

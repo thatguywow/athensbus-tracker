@@ -23,8 +23,10 @@ from logging.handlers import RotatingFileHandler
 import sys
 import time
 import queue
+import signal
+import sqlite3
 import threading
-from collections import defaultdict
+from collections import defaultdict, deque
 from datetime import datetime, timezone, timedelta
 from pathlib import Path
 
@@ -390,12 +392,52 @@ def _stop_worker(work_q, result_q, limiter, stop_event):
 
 
 
+class Outbox:
+    """Rows on their way to the database. A locked database delays them, nothing drops them."""
+
+    def __init__(self, conn, stats, max_rows=500_000):
+        self.conn, self.stats = conn, stats
+        self.rows: deque = deque()
+        self.max_rows = max_rows
+        conn.execute("PRAGMA busy_timeout=250")
+
+    def add(self, sql, params, counted=False):
+        if len(self.rows) >= self.max_rows:
+            self.stats["dropped"] = self.stats.get("dropped", 0) + 1
+            return
+        self.rows.append((sql, params, counted))
+
+    def flush(self) -> bool:
+        """Write everything in one short transaction, or keep everything."""
+        self.stats["waiting"] = len(self.rows)
+        if not self.rows:
+            return True
+        saved = bad = 0
+        try:
+            self.conn.execute("BEGIN IMMEDIATE")
+            for sql, params, counted in self.rows:
+                try:
+                    c = self.conn.execute(sql, params)
+                    saved += counted and c.rowcount > 0
+                except sqlite3.IntegrityError as e:
+                    bad += 1            # this row can never be saved
+                    log.error("row refused: %s", e)
+            self.conn.commit()
+        except sqlite3.Error as e:
+            self.conn.rollback()
+            if "locked" not in str(e) and "busy" not in str(e):
+                log.error("database not writable, %d rows kept: %s", len(self.rows), e)
+            return False
+        self.rows.clear()
+        self.stats["passages"] += saved
+        self.stats["dropped"] = self.stats.get("dropped", 0) + bad
+        self.stats["waiting"] = 0
+        return True
+
+
 def _writer_thread(result_q, stop_meta, stats, stop_event):
     conn = db.get_connection()
-    try:
-        conn.execute("PRAGMA busy_timeout=5000")
-    except Exception:
-        pass
+    outbox = Outbox(conn, stats)
     # per stop: last poll state + disappearances awaiting confirmation.
     # A vehicle must be missing from TWO consecutive polls before we record the
     # passage — a single miss is often an API glitch (vehicle reappears). The
@@ -438,18 +480,13 @@ def _writer_thread(result_q, stop_meta, stats, stop_event):
                 for (rc, stype, order) in stop_meta.get(stop_code, []):
                     if info["route_code"] != rc:
                         continue        # strict route match
-                    try:
-                        c = conn.execute("""
-                            INSERT OR IGNORE INTO stop_passages
-                                (route_code, stop_code, stop_type, stop_order,
-                                 vehicle_no, passed_at, service_date, recorded_at)
-                            VALUES (?,?,?,?,?,?,?,?)
-                        """, (rc, stop_code, stype, order, veh,
-                              pass_iso, sd, poll_iso))
-                        if c.rowcount > 0:
-                            stats["passages"] += 1
-                    except Exception:
-                        pass
+                    outbox.add("""
+                        INSERT OR IGNORE INTO stop_passages
+                            (route_code, stop_code, stop_type, stop_order,
+                             vehicle_no, passed_at, service_date, recorded_at)
+                        VALUES (?,?,?,?,?,?,?,?)
+                    """, (rc, stop_code, stype, order, veh,
+                          pass_iso, sd, poll_iso), counted=True)
 
             # 2) fresh misses → pending (confirm on next poll)
             gap = (now_dt - datetime.fromisoformat(p["polled_at"])).total_seconds() / 60
@@ -479,30 +516,27 @@ def _writer_thread(result_q, stop_meta, stats, stop_event):
                     close = item[4] if len(item) > 4 else ()
                     handle_arrival(stop_code, current, poll_iso)
                     for rc in close:      # #8 scout promotion evidence
-                        try:
-                            conn.execute(
-                                "INSERT INTO stop_promotions (route_code, stop_code, seen_at) "
-                                "VALUES (?,?,?) ON CONFLICT(route_code, stop_code) "
-                                "DO UPDATE SET seen_at=excluded.seen_at",
-                                (rc, stop_code, poll_iso))
-                        except Exception:
-                            pass
+                        outbox.add(
+                            "INSERT INTO stop_promotions (route_code, stop_code, seen_at) "
+                            "VALUES (?,?,?) ON CONFLICT(route_code, stop_code) "
+                            "DO UPDATE SET seen_at=excluded.seen_at",
+                            (rc, stop_code, poll_iso))
             except Exception as e:
                 log.error("writer error: %s", e)
             finally:
                 result_q.task_done()
         # periodic commit — runs on idle too, so writes never sit unflushed
         if time.time() - last_commit > COMMIT_EVERY_SECS:
-            try:
-                conn.commit()
-            except Exception:
-                pass
+            outbox.flush()
             last_commit = time.time()
 
-    try:
-        conn.commit(); conn.close()
-    except Exception:
-        pass
+    for _ in range(100):                # stopping: wait up to about 30 s for the lock
+        if outbox.flush():
+            break
+        time.sleep(0.05)
+    else:
+        log.error("%d rows not saved at shutdown", len(outbox.rows))
+    conn.close()
 
 
 from vehicle_classification import TROLLEY_RANGES
@@ -595,12 +629,17 @@ def main():
 
     last_log = time.time()
 
+    def stop(*_):                       # systemd stops with SIGTERM: save the rest first
+        raise KeyboardInterrupt
+    signal.signal(signal.SIGTERM, stop)
+
     try:
         last_job_run = 0.0
         while True:
             if time.time() - last_log >= LOG_EVERY_SECS:
-                log.info("two-speed: passages=%d  queue(stop=%d result=%d)",
-                         stats["passages"], work_q.qsize(), result_q.qsize())
+                log.info("two-speed: passages=%d  queue(stop=%d result=%d)  waiting=%d dropped=%d",
+                         stats["passages"], work_q.qsize(), result_q.qsize(),
+                         stats.get("waiting", 0), stats.get("dropped", 0))
                 # job_runs: αραιά (κάθε 15′) — 1 εγγραφή/λεπτό πνίγει το Pipeline
                 if time.time() - last_job_run >= JOB_RUN_EVERY_SECS:
                     try:
@@ -614,7 +653,7 @@ def main():
     except KeyboardInterrupt:
         log.info("Stopping (Ctrl-C). Flushing…")
         stop_event.set()
-        writer.join(timeout=10)
+        writer.join(timeout=60)
 
 
 if __name__ == "__main__":
